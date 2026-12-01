@@ -29,7 +29,7 @@
 //! | `dev.playwright`, `dev.agent-versions`, `dev.zed`, `dev.androidstudio` | tool data (Review) |
 //! | `dev.pnpm-store` | Report only |
 //! | `proj.<kind>` | project build output, see [`PROJECT_RULES`] |
-//! | `ai.huggingface`, `ai.lmstudio`, `ai.ollama`, `ai.whisper`, `ai.fluidaudio`, `ai.hyperframes`, `ai.ltx`, `ai.anythingllm`, `ai.chrome-models` | models (Review) |
+//! | `ai.huggingface`, `ai.lmstudio`, `ai.ollama`, `ai.whisper`, `ai.fluidaudio`, `ai.hyperframes`, `ai.ltx`, `ai.anythingllm`, `ai.chrome-models`, `ai.mlx`, `ai.torch`, `ai.vllm`, `ai.keras` | models (Review) |
 //! | `ai.anythingllm-data`, `ai.vm` | Report only |
 //! | `dev.poetry`, `dev.jetbrains`, `dev.gem`, `dev.bundler`, `dev.pyenv-cache`, `dev.rbenv-cache` | package and IDE caches (Safe) |
 //! | `dev.tool-downloads`, `dev.poetry-venvs` | browser builds and project environments (Review) |
@@ -859,6 +859,46 @@ pub static RULES: &[Rule] = &[
         ..D
     },
     Rule {
+        id: "ai.mlx",
+        rebuild: "MLX downloads cached model files again when needed.",
+        group: Group::AiModels,
+        class: Class::Review,
+        targets: &[Target::Glob(".cache/mlx")],
+        label: "MLX cache",
+        reason: "Cached model files, downloaded again when an MLX tool runs.",
+        ..D
+    },
+    Rule {
+        id: "ai.torch",
+        rebuild: "PyTorch downloads hub models and weights again on the next run.",
+        group: Group::AiModels,
+        class: Class::Review,
+        targets: &[Target::Glob(".cache/torch")],
+        label: "PyTorch cache",
+        reason: "Cached weights and hub models, downloaded again when needed.",
+        ..D
+    },
+    Rule {
+        id: "ai.vllm",
+        rebuild: "vLLM rebuilds its cache on the next run.",
+        group: Group::AiModels,
+        class: Class::Review,
+        targets: &[Target::Glob(".cache/vllm")],
+        label: "vLLM cache",
+        reason: "Compiled kernels and cached model files, rebuilt when vLLM runs.",
+        ..D
+    },
+    Rule {
+        id: "ai.keras",
+        rebuild: "Keras downloads weights again on the next run.",
+        group: Group::AiModels,
+        class: Class::Review,
+        targets: &[Target::Glob(".keras/models")],
+        label: "Keras models",
+        reason: "Cached weights, downloaded again when Keras loads them.",
+        ..D
+    },
+    Rule {
         id: "ai.vm",
         rebuild: "Nothing rebuilds a virtual machine disk. Remove it from the app that made it.",
         group: Group::AiModels,
@@ -1328,5 +1368,15 @@ mod tests {
             ),
             "Build output, project not touched for 41 days"
         );
+    }
+
+    #[test]
+    fn expanded_ai_model_rules_have_expected_classes_and_copy() {
+        for id in ["ai.mlx", "ai.torch", "ai.vllm", "ai.keras"] {
+            let r = rule(id).unwrap_or_else(|| panic!("{id}"));
+            assert_eq!(r.group, Group::AiModels, "{id}");
+            assert_eq!(r.class, Class::Review, "{id}");
+            assert!(!r.rebuild.is_empty() && !r.reason.is_empty(), "{id}");
+        }
     }
 }

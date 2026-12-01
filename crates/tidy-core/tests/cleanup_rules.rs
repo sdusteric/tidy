@@ -2434,3 +2434,24 @@ fn build_output_holding_a_denied_name_is_not_offered() {
     find(&plan, &format!("proj.node_modules:{p}/ok/node_modules"));
     absent(&plan, &format!("proj.node_modules:{p}/web/node_modules"));
 }
+
+#[test]
+fn expanded_ai_model_caches_claim_their_own_rules() {
+    let h = Home::new();
+    h.put(".cache/mlx/model.safetensors", 2 * MIB, 3 * DAY);
+    h.put(".cache/torch/hub/model.pt", 2 * MIB, 3 * DAY);
+    h.put(".cache/vllm/torch_compile_cache/a.bin", 2 * MIB, 3 * DAY);
+    h.put(".keras/models/weights.h5", 2 * MIB, 3 * DAY);
+    let (env, _) = h.env();
+    let plan = scan(&env);
+
+    for id in [
+        "ai.mlx:.cache/mlx",
+        "ai.torch:.cache/torch",
+        "ai.vllm:.cache/vllm",
+        "ai.keras:.keras/models",
+    ] {
+        assert_item(&plan, id, Class::Review, false, 2 * MIB);
+    }
+    assert_eq!(plan.items.len(), 4, "{:?}", ids(&plan));
+}

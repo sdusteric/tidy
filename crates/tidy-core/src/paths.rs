@@ -132,6 +132,12 @@ impl AppPaths {
     pub fn checkups_file(&self) -> PathBuf {
         self.data.join("checkups.jsonl")
     }
+
+    /// One disk snapshot per check up: `data/growth.jsonl`, used to diff what grew since the
+    /// previous check up.
+    pub fn growth_file(&self) -> PathBuf {
+        self.data.join("growth.jsonl")
+    }
 }
 
 // ---------- The hard denylist (design section 7) ----------

@@ -150,6 +150,12 @@ pub fn run(
             &format!("Tidy couldn't save the check up: {e}"),
         ));
     }
+    if let Some(plan) = plan.as_ref() {
+        let snapshot = crate::growth::DiskSnapshot::from_plan(at, plan);
+        if let Err(e) = crate::growth::append_snapshot(&env.paths, &snapshot) {
+            tracing::warn!("cannot save disk growth snapshot: {e}");
+        }
+    }
     let reminder = reminder::next_reminder(Some(at), env.now(), &env.tz);
     Some(CheckupOutcome {
         checkup,

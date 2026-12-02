@@ -283,3 +283,43 @@ fn a_later_check_up_appends_compares_with_the_last_and_moves_the_reminder() {
     assert_eq!(security::saved_runs(&f.env.paths).len(), 2);
     c.rt.block_on(c.core.shutdown());
 }
+
+#[test]
+fn two_checkups_record_disk_growth_for_added_cache_bytes() {
+    let f = fixture();
+    let mut c = Core::start(&f);
+    let _ = done(&c.checkup(false));
+    assert_eq!(tidy_core::growth::read_snapshots(&f.env.paths).len(), 1);
+    assert!(tidy_core::growth::latest_growth(&f.env.paths).is_none());
+
+    f.clock.set(FIXTURE_NOW + DAY);
+    let extra_cache = f.env.root.join("Library/Caches/com.example.idle/extra.bin");
+    std::fs::write(&extra_cache, vec![0x55u8; 65_536]).unwrap();
+    let stale = std::time::UNIX_EPOCH + Duration::from_secs(FIXTURE_NOW - 40 * DAY);
+    std::fs::File::options()
+        .write(true)
+        .open(&extra_cache)
+        .unwrap()
+        .set_times(
+            std::fs::FileTimes::new()
+                .set_modified(stale)
+                .set_accessed(stale),
+        )
+        .unwrap();
+
+    let _ = done(&c.checkup(false));
+    assert_eq!(tidy_core::growth::read_snapshots(&f.env.paths).len(), 2);
+    let growth =
+        tidy_core::growth::latest_growth(&f.env.paths).expect("growth after second checkup");
+    assert_eq!(growth.previous_at, FIXTURE_NOW);
+    assert_eq!(growth.current_at, FIXTURE_NOW + DAY);
+    assert!(growth.total_delta_bytes > 0);
+    assert!(
+        growth
+            .grew
+            .iter()
+            .any(|g| g.group == tidy_core::Group::Caches && g.delta_bytes > 0),
+        "{growth:?}"
+    );
+    c.rt.block_on(c.core.shutdown());
+}

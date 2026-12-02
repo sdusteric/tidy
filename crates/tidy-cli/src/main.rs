@@ -13,6 +13,7 @@
 //! | `memory` | One memory snapshot: `{"event":"memory",...}` |
 //! | `security [--include-updates]` | The Security checks: progress lines, then `{"event":"security",...}` |
 //! | `checkup [--include-updates]` | Cleanup scan, Security checks and a memory snapshot, then `{"event":"checkup",...}` |
+//! | `growth` | Compare the last two check up disk snapshots: `{"event":"growth",...}` |
 //! | `explain ID` | Cleanup scan, then the details of one item: `{"event":"explain",...}` |
 //! | `system-data` | What Tidy can measure of System Data: `{"event":"system_data",...}` |
 //!
@@ -46,7 +47,7 @@ use tidy_core::model::{
 use tidy_core::paths::{AppPaths, HOME_ENV};
 use tidy_core::procs::{LibcOpenFiles, LibcProbe};
 use tidy_core::reminder::ReminderDate;
-use tidy_core::{Env, InstanceLock, LockError, history};
+use tidy_core::{Env, InstanceLock, LockError, growth, history};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 const USAGE: &str = "usage: tidyctl <command>
@@ -62,6 +63,7 @@ commands:
   memory                                 Memory figures and top apps by memory
   security [--include-updates]           Security checks (softwareupdate only when asked)
   checkup [--include-updates]            Cleanup scan, Security checks and memory
+  growth                                 What grew between the last two check ups
   explain ID                             Why a Cleanup item is offered and what rebuilds it
   system-data                            What Tidy can measure of System Data (read-only)
   apps                                   The apps the Uninstaller lists (read-only)
@@ -121,6 +123,7 @@ enum Cmd {
     Checkup {
         include_updates: bool,
     },
+    Growth,
     Explain {
         id: String,
     },
@@ -272,6 +275,10 @@ fn parse(args: &[String]) -> Result<Cmd, String> {
             (None, _) => Err("explain needs an item id".into()),
             _ => Err("explain takes one item id".into()),
         },
+        "growth" => match it.next() {
+            None => Ok(Cmd::Growth),
+            Some(a) => Err(format!("growth takes no arguments, got {a}")),
+        },
         "system-data" => match it.next() {
             None => Ok(Cmd::SystemData),
             Some(a) => Err(format!("system-data takes no arguments, got {a}")),
@@ -377,6 +384,7 @@ fn run(cmd: Cmd) -> u8 {
             code::OK
         }
         Cmd::History { last } => history_cmd(last),
+        Cmd::Growth => growth_cmd(),
         other => with_core(other),
     }
 }
@@ -619,7 +627,7 @@ fn with_core(cmd: Cmd) -> u8 {
             }
             None => code::ERROR,
         },
-        Cmd::Help | Cmd::History { .. } => unreachable!("handled in run"),
+        Cmd::Help | Cmd::History { .. } | Cmd::Growth => unreachable!("handled in run"),
     };
     rt.block_on(core.shutdown());
     status
@@ -885,6 +893,18 @@ fn history_cmd(last: Option<usize>) -> u8 {
     code::OK
 }
 
+fn growth_cmd() -> u8 {
+    let paths = AppPaths::from_env();
+    let snapshots = growth::read_snapshots(&paths);
+    let diff = growth::latest_growth(&paths);
+    print_line(&json!({
+        "event": "growth",
+        "snapshots": snapshots.len(),
+        "growth": diff,
+    }));
+    code::OK
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -986,6 +1006,7 @@ mod tests {
                 include_updates: true
             })
         );
+        assert_eq!(parse(&args("growth")), Ok(Cmd::Growth));
     }
 
     #[test]
@@ -1006,6 +1027,7 @@ mod tests {
             "memory --all",
             "security --updates",
             "checkup now",
+            "growth extra",
         ] {
             assert!(parse(&args(bad)).is_err(), "{bad:?}");
         }

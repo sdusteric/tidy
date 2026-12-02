@@ -15,6 +15,7 @@ pub mod core;
 pub mod env;
 pub mod explain;
 pub mod gitindex;
+pub mod growth;
 pub mod history;
 pub mod large;
 pub mod lastused;

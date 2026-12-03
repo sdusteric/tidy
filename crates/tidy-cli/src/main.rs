@@ -6,6 +6,7 @@
 //! |---|---|
 //! | `scan` | Cleanup scan: progress lines, then `{"event":"plan",...}` |
 //! | `large [--min-mb N] [--not-opened] [--folders [REL_PATH]]` | Large files scan |
+//! | `duplicates [--min-mb N] [REL_DIR]` | Clone-aware duplicate files scan: `{"event":"duplicates",...}` |
 //! | `clean --safe` or `clean --ids ID,...` | Scan, then move the safe items (or the named ids) to the Trash |
 //! | `trash PATH...` | Move paths to the Trash through the Large files guard |
 //! | `empty-trash` | Delete for good the items Tidy moved to the Trash |
@@ -36,7 +37,8 @@ use std::sync::Arc;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use tidy_core::api::{Command, Event};
-use tidy_core::env::{SystemRunner, SystemSeams};
+use tidy_core::duplicates::{self, DuplicateOpts};
+use tidy_core::env::{Env, SystemRunner, SystemSeams};
 use tidy_core::large::{self, FilesFilter};
 use tidy_core::lastused::Spotlight;
 use tidy_core::memory::LibcMemory;
@@ -47,7 +49,7 @@ use tidy_core::model::{
 use tidy_core::paths::{AppPaths, HOME_ENV};
 use tidy_core::procs::{LibcOpenFiles, LibcProbe};
 use tidy_core::reminder::ReminderDate;
-use tidy_core::{Env, InstanceLock, LockError, growth, history};
+use tidy_core::{InstanceLock, LockError, growth, history};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 const USAGE: &str = "usage: tidyctl <command>
@@ -56,6 +58,7 @@ commands:
   scan                                   Cleanup scan, prints the plan
   large [--min-mb N] [--not-opened] [--folders [REL_PATH]]
                                          Large files scan
+  duplicates [--min-mb N] [REL_DIR]      Find duplicate files (excludes hardlinks and APFS clones)
   clean (--safe | --ids ID,...) [--real] Scan, then move items to the Trash
   trash PATH... [--real]                 Move paths to the Trash
   empty-trash [--real]                   Delete the items Tidy moved to the Trash
@@ -101,6 +104,10 @@ enum Cmd {
         not_opened: bool,
         /// `--folders`, with the folder to show (empty for the home folder).
         folders: Option<String>,
+    },
+    Duplicates {
+        min_mb: Option<u64>,
+        dir: Option<String>,
     },
     Clean {
         selection: Selection,
@@ -188,6 +195,29 @@ fn parse(args: &[String]) -> Result<Cmd, String> {
                 not_opened,
                 folders,
             })
+        }
+        "duplicates" => {
+            let (mut min_mb, mut dir) = (None, None);
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "--min-mb" => min_mb = Some(number("--min-mb", it.next())?),
+                    s if s.starts_with("--") => {
+                        return Err(format!("duplicates: unknown argument {s}"));
+                    }
+                    s if dir.is_none() => {
+                        if s.starts_with('/') {
+                            return Err(format!("duplicates: expected a relative folder, got {s}"));
+                        }
+                        let trimmed = s.trim_end_matches('/').to_string();
+                        if trimmed.is_empty() {
+                            return Err("duplicates: empty relative folder".into());
+                        }
+                        dir = Some(trimmed);
+                    }
+                    _ => return Err("duplicates takes at most one relative folder".into()),
+                }
+            }
+            Ok(Cmd::Duplicates { min_mb, dir })
         }
         "clean" => {
             let (mut safe, mut ids, mut real) = (false, Vec::new(), false);
@@ -385,6 +415,7 @@ fn run(cmd: Cmd) -> u8 {
         }
         Cmd::History { last } => history_cmd(last),
         Cmd::Growth => growth_cmd(),
+        Cmd::Duplicates { min_mb, dir } => duplicates_cmd(min_mb, dir),
         other => with_core(other),
     }
 }
@@ -627,7 +658,9 @@ fn with_core(cmd: Cmd) -> u8 {
             }
             None => code::ERROR,
         },
-        Cmd::Help | Cmd::History { .. } | Cmd::Growth => unreachable!("handled in run"),
+        Cmd::Help | Cmd::History { .. } | Cmd::Growth | Cmd::Duplicates { .. } => {
+            unreachable!("handled in run")
+        }
     };
     rt.block_on(core.shutdown());
     status
@@ -905,6 +938,27 @@ fn growth_cmd() -> u8 {
     code::OK
 }
 
+fn duplicates_cmd(min_mb: Option<u64>, dir: Option<String>) -> u8 {
+    let env = Env::from_env();
+    let min_bytes = min_mb.map(|m| m.saturating_mul(MB).max(1)).unwrap_or(MB);
+    let subdirs = dir.map(|d| vec![PathBuf::from(d)]).unwrap_or_default();
+    let opts = DuplicateOpts {
+        min_bytes,
+        subdirs,
+        ask_system: !env.overridden,
+    };
+    match duplicates::scan_checked(&env.root, &opts) {
+        Ok(scan) => {
+            print_line(&tagged("duplicates", &scan));
+            code::OK
+        }
+        Err(message) => {
+            print_line(&json!({ "event": "error", "message": message }));
+            code::ERROR
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1007,6 +1061,27 @@ mod tests {
             })
         );
         assert_eq!(parse(&args("growth")), Ok(Cmd::Growth));
+        assert_eq!(
+            parse(&args("duplicates")),
+            Ok(Cmd::Duplicates {
+                min_mb: None,
+                dir: None
+            })
+        );
+        assert_eq!(
+            parse(&args("duplicates --min-mb 5")),
+            Ok(Cmd::Duplicates {
+                min_mb: Some(5),
+                dir: None
+            })
+        );
+        assert_eq!(
+            parse(&args("duplicates Downloads")),
+            Ok(Cmd::Duplicates {
+                min_mb: None,
+                dir: Some("Downloads".into())
+            })
+        );
     }
 
     #[test]
@@ -1028,6 +1103,9 @@ mod tests {
             "security --updates",
             "checkup now",
             "growth extra",
+            "duplicates --min-mb",
+            "duplicates --unknown",
+            "duplicates a b",
         ] {
             assert!(parse(&args(bad)).is_err(), "{bad:?}");
         }

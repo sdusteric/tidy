@@ -12,6 +12,7 @@ pub mod checkup;
 pub mod clean;
 pub mod cleanup;
 pub mod core;
+pub mod duplicates;
 pub mod env;
 pub mod explain;
 pub mod gitindex;

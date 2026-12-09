@@ -17,10 +17,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::packages::is_package_name;
 use crate::paths::{is_denied, is_denied_name};
+use crate::walk::SF_DATALESS;
 
 const PREFIX_BYTES: usize = 8192;
 const CHUNK_BYTES: usize = 65_536;
-const SF_DATALESS: u32 = 0x4000_0000;
 const F_LOG2PHYS: libc::c_int = 49;
 
 #[repr(C)]
@@ -53,6 +53,8 @@ pub struct DuplicateOpts {
     pub subdirs: Vec<PathBuf>,
     /// Whether to ask LaunchServices/UTType for package types beyond the built-in extension list.
     pub ask_system: bool,
+    /// Absolute paths excluded from scanning (such as Tidy's own data, cache, and log directories).
+    pub exclude: Vec<PathBuf>,
 }
 
 impl Default for DuplicateOpts {
@@ -61,6 +63,7 @@ impl Default for DuplicateOpts {
             min_bytes: 1024 * 1024,
             subdirs: Vec::new(),
             ask_system: false,
+            exclude: Vec::new(),
         }
     }
 }
@@ -108,7 +111,9 @@ struct Candidate {
     bytes_logical: u64,
     dev: u64,
     ino: u64,
+    nlink: u64,
     has_shared_sibling: bool,
+    external_hardlink: bool,
 }
 
 fn open_verified_regular(path: &Path, expected_dev: u64, expected_ino: u64) -> io::Result<File> {
@@ -201,7 +206,6 @@ fn physical_signature(file: &Candidate) -> Option<(i64, Option<i64>)> {
     Some((first, mid))
 }
 
-/// Validates every component of `sub` incrementally from `root` to block symlink/package escapes.
 fn validate_subdir(
     root: &Path,
     canon_root: &Path,
@@ -214,23 +218,29 @@ fn validate_subdir(
     }
     let mut cursor = root.to_path_buf();
     for comp in sub.components() {
-        let Component::Normal(name) = comp else {
-            return Err(format!("invalid relative folder: {}", sub.display()));
-        };
-        if is_denied_name(name) || is_package_name(name, ask_system) {
-            return Err(format!(
-                "folder is inside a denied or package path: {}",
-                sub.display()
-            ));
-        }
-        cursor.push(name);
-        if is_denied(root, &cursor) {
-            return Err(format!("folder is denied: {}", sub.display()));
-        }
-        let meta = fs::symlink_metadata(&cursor)
-            .map_err(|_| format!("folder does not exist: {}", sub.display()))?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_dir() || meta.dev() != root_dev {
-            return Err(format!("not a local real directory: {}", sub.display()));
+        match comp {
+            Component::CurDir => continue,
+            Component::Normal(name) => {
+                if is_denied_name(name) || is_package_name(name, ask_system) {
+                    return Err(format!(
+                        "folder is inside a denied or package path: {}",
+                        sub.display()
+                    ));
+                }
+                cursor.push(name);
+                if is_denied(root, &cursor) {
+                    return Err(format!("folder is denied: {}", sub.display()));
+                }
+                let meta = fs::symlink_metadata(&cursor)
+                    .map_err(|_| format!("folder does not exist: {}", sub.display()))?;
+                if meta.file_type().is_symlink()
+                    || !meta.file_type().is_dir()
+                    || meta.dev() != root_dev
+                {
+                    return Err(format!("not a local real directory: {}", sub.display()));
+                }
+            }
+            _ => return Err(format!("invalid relative folder: {}", sub.display())),
         }
     }
     let canon = fs::canonicalize(&cursor)
@@ -275,11 +285,21 @@ fn collect_candidates(
         validated
     };
 
+    let canon_excludes: Vec<PathBuf> = opts
+        .exclude
+        .iter()
+        .filter_map(|p| fs::canonicalize(p).ok())
+        .collect();
+    let is_excluded = |path: &Path| canon_excludes.iter().any(|ex| path.starts_with(ex));
+
     let mut files_scanned = 0u64;
     let mut candidates = Vec::new();
     let mut visited_dirs = HashSet::new();
 
     while let Some(dir) = stack.pop() {
+        if is_excluded(&dir) {
+            continue;
+        }
         let Ok(dir_meta) = fs::symlink_metadata(&dir) else {
             continue;
         };
@@ -306,7 +326,10 @@ fn collect_candidates(
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if is_denied(&canon_root, &path) || is_denied_name(&entry.file_name()) {
+            if is_excluded(&path)
+                || is_denied(&canon_root, &path)
+                || is_denied_name(&entry.file_name())
+            {
                 continue;
             }
             let Ok(meta) = fs::symlink_metadata(&path) else {
@@ -333,6 +356,7 @@ fn collect_candidates(
                     .strip_prefix(&canon_root)
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_else(|_| path.to_string_lossy().into_owned());
+                let nlink = meta.nlink();
                 candidates.push(Candidate {
                     path,
                     rel,
@@ -340,7 +364,9 @@ fn collect_candidates(
                     bytes_logical,
                     dev: meta.dev(),
                     ino: meta.ino(),
-                    has_shared_sibling: meta.nlink() > 1,
+                    nlink,
+                    has_shared_sibling: nlink > 1,
+                    external_hardlink: nlink > 1,
                 });
             }
         }
@@ -351,44 +377,57 @@ fn collect_candidates(
 
 fn dedup_hardlinks(mut bucket: Vec<Candidate>, hardlinks_skipped: &mut u64) -> Vec<Candidate> {
     bucket.sort_by(|a, b| a.rel.cmp(&b.rel));
-    let mut seen: HashMap<(u64, u64), usize> = HashMap::new();
+    let mut seen: HashMap<(u64, u64), (usize, u64)> = HashMap::new();
     let mut unique: Vec<Candidate> = Vec::with_capacity(bucket.len());
     for item in bucket {
-        if let Some(&idx) = seen.get(&(item.dev, item.ino)) {
-            unique[idx].has_shared_sibling = true;
+        if let Some((idx, count)) = seen.get_mut(&(item.dev, item.ino)) {
+            *count += 1;
+            unique[*idx].has_shared_sibling = true;
             *hardlinks_skipped += 1;
         } else {
-            seen.insert((item.dev, item.ino), unique.len());
+            seen.insert((item.dev, item.ino), (unique.len(), 1));
             unique.push(item);
         }
+    }
+    for (&(_, _), &(idx, in_scan)) in &seen {
+        unique[idx].external_hardlink = unique[idx].nlink > in_scan;
     }
     unique
 }
 
-fn dedup_clones(files: Vec<Candidate>, clones_skipped: &mut u64) -> Vec<DuplicateFile> {
+struct ExtentCluster {
+    file: DuplicateFile,
+    external_hardlink: bool,
+}
+
+fn dedup_clones(files: Vec<Candidate>, clones_skipped: &mut u64) -> Vec<ExtentCluster> {
     let mut seen_extents: HashMap<(u64, i64, Option<i64>), usize> = HashMap::new();
-    let mut unique: Vec<DuplicateFile> = Vec::with_capacity(files.len());
+    let mut unique: Vec<ExtentCluster> = Vec::with_capacity(files.len());
     for item in files {
         let sig = physical_signature(&item);
         if let Some((first, mid)) = sig
             && let Some(&idx) = seen_extents.get(&(item.dev, first, mid))
         {
-            unique[idx].has_shared_sibling = true;
+            unique[idx].file.has_shared_sibling = true;
+            unique[idx].external_hardlink |= item.external_hardlink;
             *clones_skipped += 1;
             continue;
         }
         if let Some((first, mid)) = sig {
             seen_extents.insert((item.dev, first, mid), unique.len());
         }
-        unique.push(DuplicateFile {
-            path: item.path,
-            rel: item.rel,
-            bytes_alloc: item.bytes_alloc,
-            bytes_logical: item.bytes_logical,
-            dev: item.dev,
-            ino: item.ino,
-            physical_offset: sig.map(|s| s.0),
-            has_shared_sibling: item.has_shared_sibling,
+        unique.push(ExtentCluster {
+            file: DuplicateFile {
+                path: item.path,
+                rel: item.rel,
+                bytes_alloc: item.bytes_alloc,
+                bytes_logical: item.bytes_logical,
+                dev: item.dev,
+                ino: item.ino,
+                physical_offset: sig.map(|s| s.0),
+                has_shared_sibling: item.has_shared_sibling,
+            },
+            external_hardlink: item.external_hardlink,
         });
     }
     unique
@@ -397,7 +436,7 @@ fn dedup_clones(files: Vec<Candidate>, clones_skipped: &mut u64) -> Vec<Duplicat
 fn group_by_digest(
     unique_inodes: Vec<Candidate>,
     clones_skipped: &mut u64,
-) -> Vec<([u8; 32], Vec<DuplicateFile>)> {
+) -> Vec<([u8; 32], Vec<ExtentCluster>)> {
     let mut by_prefix: BTreeMap<[u8; 32], Vec<Candidate>> = BTreeMap::new();
     for item in unique_inodes {
         if let Ok(prefix) = sha256_regular(&item.path, item.dev, item.ino, Some(PREFIX_BYTES)) {
@@ -425,29 +464,11 @@ fn group_by_digest(
             if distinct.len() < 2 {
                 continue;
             }
-            distinct.sort_by(|a, b| a.rel.cmp(&b.rel));
+            distinct.sort_by(|a, b| a.file.rel.cmp(&b.file.rel));
             out.push((digest, distinct));
         }
     }
     out
-}
-
-fn empty_scan(root: &Path, min_bytes: u64) -> DuplicateScan {
-    DuplicateScan {
-        root: root.to_path_buf(),
-        min_bytes,
-        files_scanned: 0,
-        clones_skipped: 0,
-        hardlinks_skipped: 0,
-        reclaimable_bytes: 0,
-        groups: Vec::new(),
-    }
-}
-
-/// Scans `root` for duplicate regular files with distinct physical disk storage, returning an
-/// empty scan if `root` or `opts.subdirs` cannot be read.
-pub fn scan(root: &Path, opts: &DuplicateOpts) -> DuplicateScan {
-    scan_checked(root, opts).unwrap_or_else(|_| empty_scan(root, opts.min_bytes.max(1)))
 }
 
 /// Scans `root` for duplicate regular files with distinct physical disk storage, failing on invalid
@@ -476,25 +497,30 @@ pub fn scan_checked(root: &Path, opts: &DuplicateOpts) -> Result<DuplicateScan, 
         if unique_inodes.len() < 2 {
             continue;
         }
-        for (digest, files) in group_by_digest(unique_inodes, &mut clones_skipped) {
-            let max_alloc = files.iter().map(|f| f.bytes_alloc).max().unwrap_or(0);
-            let any_shared = files.iter().any(|f| f.has_shared_sibling);
-            let independent_alloc: u64 = files
+        for (digest, clusters) in group_by_digest(unique_inodes, &mut clones_skipped) {
+            let max_alloc = clusters
                 .iter()
-                .filter(|f| !f.has_shared_sibling)
-                .map(|f| f.bytes_alloc)
-                .fold(0u64, u64::saturating_add);
-            let independent_max = files
-                .iter()
-                .filter(|f| !f.has_shared_sibling)
-                .map(|f| f.bytes_alloc)
+                .map(|c| c.file.bytes_alloc)
                 .max()
                 .unwrap_or(0);
-            let reclaimable = if any_shared {
-                independent_alloc
+            let any_external = clusters.iter().any(|c| c.external_hardlink);
+            let internal_alloc: u64 = clusters
+                .iter()
+                .filter(|c| !c.external_hardlink)
+                .map(|c| c.file.bytes_alloc)
+                .fold(0u64, u64::saturating_add);
+            let internal_max = clusters
+                .iter()
+                .filter(|c| !c.external_hardlink)
+                .map(|c| c.file.bytes_alloc)
+                .max()
+                .unwrap_or(0);
+            let reclaimable = if any_external {
+                internal_alloc
             } else {
-                independent_alloc.saturating_sub(independent_max)
+                internal_alloc.saturating_sub(internal_max)
             };
+            let files = clusters.into_iter().map(|c| c.file).collect();
             groups.push(DuplicateGroup {
                 sha256: hex_lower(&digest),
                 bytes_logical,
@@ -581,22 +607,22 @@ mod tests {
         fs::write(root.join("empty1.bin"), b"").unwrap();
         fs::write(root.join("empty2.bin"), b"").unwrap();
 
-        let result = scan(
+        let result = scan_checked(
             root,
             &DuplicateOpts {
                 min_bytes: 0,
-                subdirs: Vec::new(),
-                ask_system: false,
+                ..Default::default()
             },
-        );
-        let large = scan(
+        )
+        .unwrap();
+        let large = scan_checked(
             root,
             &DuplicateOpts {
                 min_bytes: 16_384,
-                subdirs: Vec::new(),
-                ask_system: false,
+                ..Default::default()
             },
-        );
+        )
+        .unwrap();
         assert!(result.groups.iter().all(|g| g.bytes_logical > 0));
         assert_eq!(large.groups.len(), 1);
         assert_eq!(large.groups[0].files.len(), 2);
@@ -621,28 +647,28 @@ mod tests {
         fs::write(&original, vec![0x33u8; 32_768]).unwrap();
         fs::hard_link(&original, &linked).unwrap();
 
-        let only_links = scan(
+        let only_links = scan_checked(
             root,
             &DuplicateOpts {
                 min_bytes: 16_384,
-                subdirs: Vec::new(),
-                ask_system: false,
+                ..Default::default()
             },
-        );
+        )
+        .unwrap();
         assert!(only_links.groups.is_empty());
         assert_eq!(only_links.hardlinks_skipped, 1);
         assert_eq!(only_links.reclaimable_bytes, 0);
 
         let distinct = root.join("z_distinct.bin");
         fs::write(&distinct, vec![0x33u8; 32_768]).unwrap();
-        let mixed = scan(
+        let mixed = scan_checked(
             root,
             &DuplicateOpts {
                 min_bytes: 16_384,
-                subdirs: Vec::new(),
-                ask_system: false,
+                ..Default::default()
             },
-        );
+        )
+        .unwrap();
         assert_eq!(mixed.groups.len(), 1);
         let group = &mixed.groups[0];
         assert_eq!(group.files.len(), 2);
@@ -652,32 +678,60 @@ mod tests {
     }
 
     #[test]
-    fn skips_apfs_clones_created_with_clonefile() {
+    fn skips_apfs_clones_and_counts_distinct_clone_clusters_as_reclaimable() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        let src = root.join("source.bin");
-        let dst = root.join("clone.bin");
-        fs::write(&src, vec![0x77u8; 65_536]).unwrap();
+        let payload = vec![0x77u8; 65_536];
+        let src_a = root.join("a.bin");
+        let dst_a = root.join("a_clone.bin");
+        fs::write(&src_a, &payload).unwrap();
 
-        let c_src = CString::new(src.as_os_str().as_bytes()).unwrap();
-        let c_dst = CString::new(dst.as_os_str().as_bytes()).unwrap();
-        let rc = unsafe { clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) };
-        if rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ENOTSUP) {
+        let clone = |from: &Path, to: &Path| -> Option<()> {
+            let c_src = CString::new(from.as_os_str().as_bytes()).unwrap();
+            let c_dst = CString::new(to.as_os_str().as_bytes()).unwrap();
+            let rc = unsafe { clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) };
+            if rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ENOTSUP) {
+                return None;
+            }
+            assert_eq!(rc, 0, "clonefile failed on temp dir");
+            Some(())
+        };
+        if clone(&src_a, &dst_a).is_none() {
             return;
         }
-        assert_eq!(rc, 0, "clonefile failed on temp dir");
 
-        let result = scan(
+        let single_cluster = scan_checked(
             root,
             &DuplicateOpts {
                 min_bytes: 16_384,
-                subdirs: Vec::new(),
-                ask_system: false,
+                ..Default::default()
             },
+        )
+        .unwrap();
+        assert!(single_cluster.groups.is_empty());
+        assert_eq!(single_cluster.clones_skipped, 1);
+        assert_eq!(single_cluster.reclaimable_bytes, 0);
+
+        let src_b = root.join("b.bin");
+        let dst_b = root.join("b_clone.bin");
+        fs::write(&src_b, &payload).unwrap();
+        clone(&src_b, &dst_b).unwrap();
+
+        let two_clusters = scan_checked(
+            root,
+            &DuplicateOpts {
+                min_bytes: 16_384,
+                subdirs: vec![PathBuf::from(".")],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(two_clusters.groups.len(), 1);
+        assert_eq!(two_clusters.clones_skipped, 2);
+        assert_eq!(
+            two_clusters.groups[0].reclaimable_bytes,
+            two_clusters.groups[0].bytes_alloc
         );
-        assert!(result.groups.is_empty());
-        assert_eq!(result.clones_skipped, 1);
-        assert_eq!(result.reclaimable_bytes, 0);
     }
 
     #[test]
@@ -695,7 +749,7 @@ mod tests {
                 &DuplicateOpts {
                     min_bytes: 1,
                     subdirs: vec![PathBuf::from(bad)],
-                    ask_system: false,
+                    ..Default::default()
                 },
             );
             assert!(res.is_err(), "expected rejection for {bad}");
@@ -715,14 +769,14 @@ mod tests {
         fs::write(root.join("App.app/Contents/pkg.bin"), &payload).unwrap();
         symlink(root.join("keep.bin"), root.join("sym.bin")).unwrap();
 
-        let result = scan(
+        let result = scan_checked(
             root,
             &DuplicateOpts {
                 min_bytes: 16_384,
-                subdirs: Vec::new(),
-                ask_system: false,
+                ..Default::default()
             },
-        );
+        )
+        .unwrap();
         assert!(result.groups.is_empty());
         assert_eq!(result.files_scanned, 1);
     }

@@ -201,7 +201,7 @@ fn parse(args: &[String]) -> Result<Cmd, String> {
             while let Some(a) = it.next() {
                 match a.as_str() {
                     "--min-mb" => min_mb = Some(number("--min-mb", it.next())?),
-                    s if s.starts_with("--") => {
+                    s if s.starts_with('-') => {
                         return Err(format!("duplicates: unknown argument {s}"));
                     }
                     s if dir.is_none() => {
@@ -420,8 +420,6 @@ fn run(cmd: Cmd) -> u8 {
     }
 }
 
-// ---------- Output ----------
-
 /// Prints one JSON line. A closed stdout is not an error worth more than ignoring.
 fn print_line(v: &Value) {
     use std::io::Write;
@@ -486,8 +484,6 @@ fn event_line(ev: &Event) -> Value {
         }
     }
 }
-
-// ---------- Commands that use the core ----------
 
 fn with_core(cmd: Cmd) -> u8 {
     let env = Env::from_env_with(SystemSeams {
@@ -825,8 +821,6 @@ fn all_done(entry: &HistoryEntry) -> bool {
             .all(|i| matches!(i.result, ItemResult::Trashed | ItemResult::Deleted))
 }
 
-// ---------- large ----------
-
 fn print_files(env: &Env, scan: &LargeScan, not_opened: bool, min: u64) -> u8 {
     let filter = if not_opened {
         FilesFilter::NotOpened
@@ -900,8 +894,6 @@ fn print_folders(scan: &LargeScan, rel: &str, min: u64) -> u8 {
     code::OK
 }
 
-// ---------- history ----------
-
 fn history_cmd(last: Option<usize>) -> u8 {
     let paths = AppPaths::from_env();
     let entries = match last {
@@ -929,7 +921,7 @@ fn history_cmd(last: Option<usize>) -> u8 {
 fn growth_cmd() -> u8 {
     let paths = AppPaths::from_env();
     let snapshots = growth::read_snapshots(&paths);
-    let diff = growth::latest_growth(&paths);
+    let diff = growth::diff_latest(&snapshots);
     print_line(&json!({
         "event": "growth",
         "snapshots": snapshots.len(),
@@ -946,6 +938,11 @@ fn duplicates_cmd(min_mb: Option<u64>, dir: Option<String>) -> u8 {
         min_bytes,
         subdirs,
         ask_system: !env.overridden,
+        exclude: vec![
+            env.paths.data.clone(),
+            env.paths.cache.clone(),
+            env.paths.logs.clone(),
+        ],
     };
     match duplicates::scan_checked(&env.root, &opts) {
         Ok(scan) => {

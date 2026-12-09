@@ -136,14 +136,18 @@ pub fn append_snapshot(paths: &AppPaths, snapshot: &DiskSnapshot) -> io::Result<
     append_json_line(&paths.growth_file(), snapshot)
 }
 
-/// Growth between the last two recorded check up snapshots, if at least two exist.
-pub fn latest_growth(paths: &AppPaths) -> Option<DiskGrowth> {
-    let snapshots = read_snapshots(paths);
+/// Growth between the last two snapshots in `snapshots`, if at least two exist.
+pub fn diff_latest(snapshots: &[DiskSnapshot]) -> Option<DiskGrowth> {
     let len = snapshots.len();
     if len < 2 {
         return None;
     }
     Some(diff(&snapshots[len - 2], &snapshots[len - 1]))
+}
+
+/// Growth between the last two recorded check up snapshots, if at least two exist.
+pub fn latest_growth(paths: &AppPaths) -> Option<DiskGrowth> {
+    diff_latest(&read_snapshots(paths))
 }
 
 #[cfg(test)]

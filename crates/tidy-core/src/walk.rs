@@ -455,10 +455,8 @@ fn count(meta: &std::fs::Metadata, inodes: &Inodes, total: &mut Size) {
     total.files += 1;
 }
 
-// ---------- The bulk walker ----------
-
 /// `st_flags` bit for a dataless (cloud placeholder) item, from `<sys/stat.h>`.
-const SF_DATALESS: u32 = 0x4000_0000;
+pub(crate) const SF_DATALESS: u32 = 0x4000_0000;
 /// `ATTR_CMN_ERROR`, from `<sys/attr.h>` (not in the libc crate).
 const ATTR_CMN_ERROR: u32 = 0x2000_0000;
 /// `fsobj_type_t` values (`enum vtype` in `<sys/vnode.h>`).

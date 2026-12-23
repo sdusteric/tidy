@@ -457,6 +457,13 @@ fn event_line(ev: &Event) -> Value {
         Event::LargeResult(scan) => json!({
             "event": "large_result", "root": scan.root, "items": scan.items.len(),
         }),
+        Event::DuplicatesResult(scan) => json!({
+            "event": "duplicates_result",
+            "root": scan.root,
+            "groups": scan.groups.len(),
+            "reclaimable_bytes": scan.reclaimable_bytes,
+        }),
+        Event::CheckupStopped => json!({"event": "checkup_stopped"}),
         Event::ScanStopped { kind } => json!({"event": "stopped", "kind": kind}),
         Event::CleanProgress { done, total } => {
             json!({"event": "clean_progress", "done": done, "total": total})

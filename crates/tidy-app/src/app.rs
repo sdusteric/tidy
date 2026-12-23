@@ -4,7 +4,9 @@
 //! The app never trashes anything itself. Every change to the disk goes out as a
 //! [`Command`]; the model only reflects the [`Event`]s that come back.
 
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -12,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::*;
 use tidy_core::api::{Command, CoreHandle, Event, ScanKind};
+use tidy_core::duplicates::DuplicateScan;
 use tidy_core::env::Clock;
 use tidy_core::model::{
     Class, FolderNode, Group as CleanGroup, HistoryEntry, Item as CleanItem, ItemResult, LargeItem,
@@ -492,13 +495,14 @@ impl CleanupState {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LargeMode {
     Files,
     Folders,
+    Duplicates,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LargeFilter {
     Biggest,
     NotOpened,
@@ -512,6 +516,13 @@ pub enum LargeRow {
     Rest {
         count: u64,
         bytes: u64,
+    },
+    /// Header for one duplicate group in Duplicates mode.
+    GroupHeader {
+        sha256: String,
+        count: usize,
+        copy_bytes: u64,
+        reclaimable_bytes: u64,
     },
 }
 
@@ -532,10 +543,47 @@ pub struct LargeEntry {
     pub share: Option<f32>,
     /// Folders mode: a double click or the chevron opens it.
     pub drill: bool,
+    /// Duplicates mode: group digest this copy belongs to.
+    pub duplicate_group: Option<String>,
+    /// Duplicates mode: e.g. "Copy 1 of 3".
+    pub copy_label: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LargeRowCacheKey {
+    scan_gen: u64,
+    dup_gen: u64,
+    mode: LargeMode,
+    filter: LargeFilter,
+    min: u64,
+    folder: String,
+    gone_sig: (usize, u64),
+    dup_gone_sig: (usize, u64),
+    not_opened_days: u32,
+    day_bucket: u64,
+}
+
+struct LargeRowCache {
+    key: LargeRowCacheKey,
+    rows: Rc<Vec<LargeRow>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LargeCountCacheKey {
+    scan_gen: u64,
+    min: u64,
+    gone_sig: (usize, u64),
+}
+
+struct LargeCountCache {
+    key: LargeCountCacheKey,
+    count: Option<usize>,
 }
 
 pub struct LargeState {
     pub scan: Option<LargeScan>,
+    pub duplicates: Option<DuplicateScan>,
+    pub dup_scanned_at: Option<u64>,
     pub mode: LargeMode,
     pub filter: LargeFilter,
     /// The threshold in bytes. Changing it refilters the saved scan.
@@ -546,18 +594,30 @@ pub struct LargeState {
     pub selected: BTreeSet<String>,
     pub skipped: HashMap<String, String>,
     pub leaving: HashSet<String>,
+    /// Removed `rel`s for the Large files (`Files`/`Folders`) scan.
     pub gone: HashSet<String>,
+    /// Removed `rel`s for the Duplicates scan, cleared only by a fresh Duplicates scan.
+    pub dup_gone: HashSet<String>,
+    /// Removals recorded while a Duplicates scan is in flight, preserved when its result lands.
+    dup_removed_during_scan: HashSet<String>,
     pub scanning: Option<u64>,
+    pub dup_scanning: Option<u64>,
     pub trashing: Option<Progress>,
     pub notice: Option<Notice>,
     /// A dismissed notice that is still fading out (200 ms).
     pub notice_leaving: Option<Notice>,
+    scan_gen: u64,
+    dup_gen: u64,
+    row_cache: RefCell<Option<LargeRowCache>>,
+    count_cache: RefCell<Option<LargeCountCache>>,
 }
 
 impl LargeState {
     pub fn new(min: u64) -> LargeState {
         LargeState {
             scan: None,
+            duplicates: None,
+            dup_scanned_at: None,
             mode: LargeMode::Files,
             filter: LargeFilter::Biggest,
             min,
@@ -566,28 +626,187 @@ impl LargeState {
             skipped: HashMap::new(),
             leaving: HashSet::new(),
             gone: HashSet::new(),
+            dup_gone: HashSet::new(),
+            dup_removed_during_scan: HashSet::new(),
             scanning: None,
+            dup_scanning: None,
             trashing: None,
             notice: None,
             notice_leaving: None,
+            scan_gen: 0,
+            dup_gen: 0,
+            row_cache: RefCell::new(None),
+            count_cache: RefCell::new(None),
         }
+    }
+
+    /// True when `rel` or any ancestor folder is in `set`.
+    fn rel_in_set(set: &HashSet<String>, rel: &str) -> bool {
+        if set.is_empty() {
+            return false;
+        }
+        if set.contains(rel) {
+            return true;
+        }
+        let mut cursor = rel;
+        while let Some((parent, _)) = cursor.rsplit_once('/') {
+            if set.contains(parent) {
+                return true;
+            }
+            cursor = parent;
+        }
+        false
+    }
+
+    /// True when `rel` itself or any ancestor folder of `rel` has been trashed or pruned from the
+    /// Large scan.
+    pub fn is_gone(&self, rel: &str) -> bool {
+        Self::rel_in_set(&self.gone, rel)
+    }
+
+    /// True when `rel` itself or any ancestor folder has been trashed or pruned from the
+    /// Duplicates scan.
+    pub fn is_dup_gone(&self, rel: &str) -> bool {
+        Self::rel_in_set(&self.dup_gone, rel)
+    }
+
+    fn mark_removed(&mut self, rel: String) -> bool {
+        if self.dup_scanning.is_some() {
+            self.dup_removed_during_scan.insert(rel.clone());
+        }
+        let a = self.gone.insert(rel.clone());
+        let b = self.dup_gone.insert(rel);
+        a || b
+    }
+
+    fn clean_stale_selection_and_folder(&mut self) {
+        let active_set = match self.mode {
+            LargeMode::Duplicates => &self.dup_gone,
+            LargeMode::Files | LargeMode::Folders => &self.gone,
+        };
+        let stale: Vec<String> = self
+            .selected
+            .iter()
+            .filter(|r| Self::rel_in_set(active_set, r))
+            .cloned()
+            .collect();
+        for r in stale {
+            self.selected.remove(&r);
+        }
+        while !self.folder.is_empty() && self.is_gone(&self.folder) {
+            self.folder = self
+                .folder
+                .rsplit_once('/')
+                .map(|(p, _)| p.to_string())
+                .unwrap_or_default();
+        }
+    }
+
+    fn has_ancestor_in_gone(&self, rel: &str) -> bool {
+        let mut cursor = rel;
+        while let Some((parent, _)) = cursor.rsplit_once('/') {
+            if self.gone.contains(parent) {
+                return true;
+            }
+            cursor = parent;
+        }
+        false
+    }
+
+    fn bytes_of_rel(scan: &LargeScan, rel: &str) -> u64 {
+        if let Some(node) = scan.tree.find(rel) {
+            return node.bytes_alloc;
+        }
+        scan.items
+            .iter()
+            .find(|i| i.rel == rel)
+            .map_or(0, |i| i.bytes_alloc)
+    }
+
+    /// Allocated bytes of maximal removed items strictly below `prefix` (or anywhere in the scan
+    /// when `prefix` is empty). Nested removals are never subtracted twice.
+    fn removed_bytes_under(&self, scan: &LargeScan, prefix: &str) -> u64 {
+        if self.gone.is_empty() {
+            return 0;
+        }
+        let mut removed = 0u64;
+        for rel in &self.gone {
+            let under = if prefix.is_empty() {
+                !rel.is_empty()
+            } else {
+                rel.len() > prefix.len()
+                    && rel.starts_with(prefix)
+                    && rel.as_bytes()[prefix.len()] == b'/'
+            };
+            if under && !self.has_ancestor_in_gone(rel) {
+                removed = removed.saturating_add(Self::bytes_of_rel(scan, rel));
+            }
+        }
+        removed
+    }
+
+    fn set_signature(set: &HashSet<String>) -> (usize, u64) {
+        let mut acc = 0u64;
+        for rel in set {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            rel.hash(&mut h);
+            acc ^= h.finish();
+        }
+        (set.len(), acc)
+    }
+
+    /// Cached rows for the current mode, filter, threshold and folder. Recomputed only when the
+    /// underlying scan, filters, folder, removed set or minute bucket changes.
+    pub fn rows_rc(&self, now: u64, days: u32) -> Rc<Vec<LargeRow>> {
+        let day_bucket = if self.mode == LargeMode::Files && self.filter == LargeFilter::NotOpened {
+            now / 60
+        } else {
+            0
+        };
+        let key = LargeRowCacheKey {
+            scan_gen: self.scan_gen,
+            dup_gen: self.dup_gen,
+            mode: self.mode,
+            filter: self.filter,
+            min: self.min,
+            folder: self.folder.clone(),
+            gone_sig: Self::set_signature(&self.gone),
+            dup_gone_sig: Self::set_signature(&self.dup_gone),
+            not_opened_days: days,
+            day_bucket,
+        };
+        if let Some(cached) = self.row_cache.borrow().as_ref()
+            && cached.key == key
+        {
+            return Rc::clone(&cached.rows);
+        }
+        let rows = Rc::new(self.compute_rows(now, days));
+        *self.row_cache.borrow_mut() = Some(LargeRowCache {
+            key,
+            rows: Rc::clone(&rows),
+        });
+        rows
     }
 
     /// The rows for the current mode, filter, threshold and folder. Rows of items already
     /// trashed are left out. `days` is the "not opened" age.
     pub fn rows(&self, now: u64, days: u32) -> Vec<LargeRow> {
-        let Some(scan) = &self.scan else {
-            return Vec::new();
-        };
+        (*self.rows_rc(now, days)).clone()
+    }
+
+    fn compute_rows(&self, now: u64, days: u32) -> Vec<LargeRow> {
         match self.mode {
             LargeMode::Files => {
+                let Some(scan) = &self.scan else {
+                    return Vec::new();
+                };
                 let items: Vec<&LargeItem> = match self.filter {
                     LargeFilter::Biggest => scan.biggest(self.min),
                     LargeFilter::NotOpened => scan.not_opened(self.min, now, days),
                 };
                 items
                     .into_iter()
-                    .filter(|i| !self.gone.contains(&i.rel))
+                    .filter(|i| !self.is_gone(&i.rel))
                     .map(|i| {
                         LargeRow::Item(LargeEntry {
                             rel: i.rel.clone(),
@@ -601,43 +820,165 @@ impl LargeState {
                             files: 0,
                             share: None,
                             drill: false,
+                            duplicate_group: None,
+                            copy_label: None,
                         })
                     })
                     .collect()
             }
             LargeMode::Folders => {
+                let Some(scan) = &self.scan else {
+                    return Vec::new();
+                };
                 let node = scan.tree.find(&self.folder).unwrap_or(&scan.tree);
                 let (shown, rest_count, rest_alloc) = node.split_at(self.min);
-                let total = node.bytes_alloc.max(1) as f64;
-                let mut rows: Vec<LargeRow> = shown
-                    .into_iter()
-                    .filter(|c| !self.gone.contains(&c.rel))
-                    .map(|c| {
-                        let kind = c.kind.unwrap_or(LargeKind::Folder);
-                        LargeRow::Item(LargeEntry {
-                            rel: c.rel.clone(),
-                            name: c.name.clone(),
-                            path: scan.root.join(&c.rel),
-                            kind,
-                            bytes: c.bytes_alloc,
-                            last_used: None,
-                            source: UseSource::FileTimes,
-                            app_data: c.rel == "Library" || c.rel.starts_with("Library/"),
-                            files: c.files,
-                            share: Some((c.bytes_alloc as f64 / total).clamp(0., 1.) as f32),
-                            drill: kind == LargeKind::Folder && has_contents(c),
-                        })
-                    })
-                    .collect();
-                if rest_count > 0 {
+                let node_removed = self.removed_bytes_under(scan, &node.rel);
+                let eff_node_bytes = node.bytes_alloc.saturating_sub(node_removed);
+                let total = eff_node_bytes.max(1) as f64;
+                let mut shown_removed = 0u64;
+                let mut entries: Vec<LargeEntry> = Vec::with_capacity(shown.len());
+                for c in shown {
+                    if self.is_gone(&c.rel) {
+                        shown_removed = shown_removed.saturating_add(c.bytes_alloc);
+                        continue;
+                    }
+                    let child_removed = self.removed_bytes_under(scan, &c.rel);
+                    shown_removed = shown_removed.saturating_add(child_removed);
+                    let eff_bytes = c.bytes_alloc.saturating_sub(child_removed);
+                    let kind = c.kind.unwrap_or(LargeKind::Folder);
+                    entries.push(LargeEntry {
+                        rel: c.rel.clone(),
+                        name: c.name.clone(),
+                        path: scan.root.join(&c.rel),
+                        kind,
+                        bytes: eff_bytes,
+                        last_used: None,
+                        source: UseSource::FileTimes,
+                        app_data: c.rel == "Library" || c.rel.starts_with("Library/"),
+                        files: c.files,
+                        share: Some((eff_bytes as f64 / total).clamp(0., 1.) as f32),
+                        drill: kind == LargeKind::Folder && has_contents(c),
+                        duplicate_group: None,
+                        copy_label: None,
+                    });
+                }
+                entries.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.name.cmp(&b.name)));
+                let mut rows: Vec<LargeRow> = entries.into_iter().map(LargeRow::Item).collect();
+                let rest_removed = node_removed.saturating_sub(shown_removed);
+                let eff_rest_alloc = rest_alloc.saturating_sub(rest_removed);
+                if rest_count > 0 && (eff_rest_alloc > 0 || self.gone.is_empty()) {
                     rows.push(LargeRow::Rest {
                         count: rest_count,
-                        bytes: rest_alloc,
+                        bytes: eff_rest_alloc,
                     });
                 }
                 rows
             }
+            LargeMode::Duplicates => {
+                let Some(dup) = &self.duplicates else {
+                    return Vec::new();
+                };
+                let mut rows = Vec::new();
+                for group in &dup.groups {
+                    if group.bytes_alloc < self.min && group.bytes_logical < self.min {
+                        continue;
+                    }
+                    let remaining: Vec<_> = group
+                        .files
+                        .iter()
+                        .filter(|f| !self.is_dup_gone(&f.rel))
+                        .collect();
+                    if remaining.len() < 2 {
+                        continue;
+                    }
+                    let copy_bytes = remaining
+                        .iter()
+                        .map(|f| f.bytes_alloc)
+                        .max()
+                        .unwrap_or(group.bytes_alloc);
+                    let any_external = remaining.iter().any(|f| f.external_hardlink);
+                    let internal_alloc: u64 = remaining
+                        .iter()
+                        .filter(|f| !f.external_hardlink)
+                        .map(|f| f.bytes_alloc)
+                        .fold(0u64, u64::saturating_add);
+                    let internal_max = remaining
+                        .iter()
+                        .filter(|f| !f.external_hardlink)
+                        .map(|f| f.bytes_alloc)
+                        .max()
+                        .unwrap_or(0);
+                    let reclaimable = if any_external {
+                        internal_alloc
+                    } else {
+                        internal_alloc.saturating_sub(internal_max)
+                    };
+                    rows.push(LargeRow::GroupHeader {
+                        sha256: group.sha256.clone(),
+                        count: remaining.len(),
+                        copy_bytes,
+                        reclaimable_bytes: reclaimable,
+                    });
+                    for (ix, file) in remaining.iter().enumerate() {
+                        let name = file
+                            .path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| file.rel.clone());
+                        rows.push(LargeRow::Item(LargeEntry {
+                            rel: file.rel.clone(),
+                            name,
+                            path: file.path.clone(),
+                            kind: LargeKind::File,
+                            bytes: file.bytes_alloc,
+                            last_used: None,
+                            source: UseSource::FileTimes,
+                            app_data: file.rel == "Library" || file.rel.starts_with("Library/"),
+                            files: 0,
+                            share: None,
+                            drill: false,
+                            duplicate_group: Some(group.sha256.clone()),
+                            copy_label: Some(format!("Copy {} of {}", ix + 1, remaining.len())),
+                        }));
+                    }
+                }
+                rows
+            }
         }
+    }
+
+    /// File names of any duplicate groups where every visible remaining copy is selected.
+    pub fn all_copies_selected_names(&self, rows: &[LargeRow]) -> Vec<String> {
+        if self.mode != LargeMode::Duplicates || self.selected.is_empty() {
+            return Vec::new();
+        }
+        let mut groups: Vec<(&str, String, usize, usize)> = Vec::new();
+        for row in rows {
+            if let LargeRow::Item(e) = row
+                && let Some(group) = e.duplicate_group.as_deref()
+            {
+                let entry = if let Some(found) = groups.iter_mut().find(|g| g.0 == group) {
+                    found
+                } else {
+                    groups.push((group, e.name.clone(), 0, 0));
+                    groups.last_mut().expect("just pushed")
+                };
+                entry.2 += 1;
+                if self.selected.contains(&e.rel) {
+                    entry.3 += 1;
+                }
+            }
+        }
+        groups
+            .into_iter()
+            .filter(|(_, _, total, sel)| *total > 0 && sel == total)
+            .map(|(_, name, _, _)| name)
+            .collect()
+    }
+
+    /// True when every visible remaining copy in at least one duplicate group is selected.
+    pub fn all_copies_selected(&self, rows: &[LargeRow]) -> bool {
+        !self.all_copies_selected_names(rows).is_empty()
     }
 
     /// The breadcrumb segments in Folders mode: (label, rel) from "Home" down to the open
@@ -665,21 +1006,54 @@ impl LargeState {
             .collect()
     }
 
-    /// The count for the sidebar: items at or above the threshold.
+    /// The count for the sidebar: items at or above the threshold. Cached across redraws.
     pub fn item_count(&self) -> Option<usize> {
-        self.scan.as_ref().map(|s| {
+        let key = LargeCountCacheKey {
+            scan_gen: self.scan_gen,
+            min: self.min,
+            gone_sig: Self::set_signature(&self.gone),
+        };
+        if let Some(cached) = self.count_cache.borrow().as_ref()
+            && cached.key == key
+        {
+            return cached.count;
+        }
+        let count = self.scan.as_ref().map(|s| {
             s.biggest(self.min)
                 .into_iter()
-                .filter(|i| !self.gone.contains(&i.rel))
+                .filter(|i| !self.is_gone(&i.rel))
                 .count()
-        })
+        });
+        *self.count_cache.borrow_mut() = Some(LargeCountCache { key, count });
+        count
     }
 
-    /// The `rel` of a path under the scan root, if it is one.
+    /// The active scan root for the current mode.
+    pub fn active_root(&self) -> Option<&Path> {
+        match self.mode {
+            LargeMode::Duplicates => self
+                .duplicates
+                .as_ref()
+                .map(|d| d.root.as_path())
+                .or_else(|| self.scan.as_ref().map(|s| s.root.as_path())),
+            LargeMode::Files | LargeMode::Folders => self.scan.as_ref().map(|s| s.root.as_path()),
+        }
+    }
+
+    /// The `rel` of a path under either the Large scan root or the Duplicates scan root.
     fn rel_of(&self, path: &Path) -> Option<String> {
-        let scan = self.scan.as_ref()?;
-        let rel = path.strip_prefix(&scan.root).ok()?;
-        Some(rel.to_string_lossy().replace('\\', "/"))
+        for root in [
+            self.scan.as_ref().map(|s| s.root.as_path()),
+            self.duplicates.as_ref().map(|d| d.root.as_path()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Ok(rel) = path.strip_prefix(root) {
+                return Some(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+        None
     }
 }
 
@@ -751,12 +1125,14 @@ impl TidyModel {
             self.set_plan(plan);
         }
         self.large.scan = large;
+        self.large.scan_gen = self.large.scan_gen.wrapping_add(1);
         self.disk = disk;
     }
 
     /// The saved result of the last Large files scan, shown until a new scan arrives.
     pub fn load_cached_large(&mut self, scan: LargeScan) {
         self.large.scan = Some(scan);
+        self.large.scan_gen = self.large.scan_gen.wrapping_add(1);
     }
 
     // ----- screens -----
@@ -800,21 +1176,28 @@ impl TidyModel {
                 (targets, Vec::new(), plan.scanned_at)
             }
             Screen::Large => {
-                if self.large.scanning.is_some() || self.large.trashing.is_some() {
+                if self.large.scanning.is_some()
+                    || self.large.dup_scanning.is_some()
+                    || self.large.trashing.is_some()
+                {
                     return;
                 }
-                let Some(scan) = &self.large.scan else {
+                let Some(stamp) = (match self.large.mode {
+                    LargeMode::Duplicates => self.large.dup_scanned_at,
+                    LargeMode::Files | LargeMode::Folders => {
+                        self.large.scan.as_ref().map(|s| s.scanned_at)
+                    }
+                }) else {
                     return;
                 };
-                let stamp = scan.scanned_at;
                 let now = now_unix(cx);
                 let targets: Targets = self
                     .large
-                    .rows(now, self.settings.not_opened_days)
-                    .into_iter()
+                    .rows_rc(now, self.settings.not_opened_days)
+                    .iter()
                     .filter_map(|r| match r {
                         LargeRow::Item(e) if !self.large.leaving.contains(&e.rel) => {
-                            Some((e.rel, vec![e.path]))
+                            Some((e.rel.clone(), vec![e.path.clone()]))
                         }
                         _ => None,
                     })
@@ -852,7 +1235,8 @@ impl TidyModel {
             let _ = this.update(cx, |m, cx| {
                 // A rescan that finished meanwhile has its own rows; this answer is old.
                 let same = m.cleanup.plan.as_ref().map(|p| p.scanned_at) == Some(stamp)
-                    || m.large.scan.as_ref().map(|s| s.scanned_at) == Some(stamp);
+                    || m.large.scan.as_ref().map(|s| s.scanned_at) == Some(stamp)
+                    || m.large.dup_scanned_at == Some(stamp);
                 if same && m.apply_missing(ids, rels) {
                     cx.notify();
                 }
@@ -881,11 +1265,14 @@ impl TidyModel {
             }
         }
         for rel in rels {
-            if self.large.gone.insert(rel.clone()) {
+            if self.large.mark_removed(rel.clone()) {
                 self.large.selected.remove(&rel);
                 self.large.skipped.remove(&rel);
                 changed = true;
             }
+        }
+        if changed {
+            self.large.clean_stale_selection_and_folder();
         }
         changed
     }
@@ -934,7 +1321,13 @@ impl TidyModel {
         match self.screen {
             Screen::Checkup => self.run_checkup(cx),
             Screen::Cleanup => self.scan_cleanup(cx),
-            Screen::Large => self.scan_large(cx),
+            Screen::Large => {
+                if self.large.mode == LargeMode::Duplicates {
+                    self.scan_duplicates(cx);
+                } else {
+                    self.scan_large(cx);
+                }
+            }
             Screen::Memory => self.snapshot_memory(cx),
             Screen::Security => self.run_security(false, cx),
             Screen::Uninstaller => self.rescan_uninstaller(cx),
@@ -1155,6 +1548,20 @@ impl TidyModel {
         }
     }
 
+    pub fn scan_duplicates(&mut self, cx: &mut Context<Self>) {
+        if self.large.dup_scanning.is_some() || self.large.trashing.is_some() {
+            return;
+        }
+        let min_bytes = Some(1024 * 1024);
+        if send(cx, Command::ScanDuplicates { min_bytes }) {
+            self.large.dup_scanning = Some(0);
+            self.large.dup_removed_during_scan.clear();
+            self.large.notice = None;
+            self.begin_activity();
+            cx.notify();
+        }
+    }
+
     /// Stop on the toolbar: cancels the running scan.
     pub fn stop_scan(&mut self, cx: &mut Context<Self>) {
         send(cx, Command::Cancel);
@@ -1165,8 +1572,36 @@ impl TidyModel {
             self.large.mode = mode;
             self.large.selected.clear();
             self.large.folder.clear();
+            self.prune_missing(cx);
             cx.notify();
         }
+    }
+
+    /// In Duplicates mode, selects every copy after the first in `sha256` and leaves the first
+    /// copy unticked so the user keeps one copy with a single click.
+    pub fn select_duplicate_extras(&mut self, sha256: &str, cx: &mut Context<Self>) {
+        if self.large.mode != LargeMode::Duplicates || self.large.trashing.is_some() {
+            return;
+        }
+        let now = now_unix(cx);
+        let rows = self.large.rows_rc(now, self.settings.not_opened_days);
+        let group_rels: Vec<String> = rows
+            .iter()
+            .filter_map(|r| match r {
+                LargeRow::Item(e) if e.duplicate_group.as_deref() == Some(sha256) => {
+                    Some(e.rel.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        if group_rels.len() < 2 {
+            return;
+        }
+        self.large.selected.remove(&group_rels[0]);
+        for rel in &group_rels[1..] {
+            self.large.selected.insert(rel.clone());
+        }
+        cx.notify();
     }
 
     pub fn set_filter(&mut self, filter: LargeFilter, cx: &mut Context<Self>) {
@@ -1246,7 +1681,7 @@ impl TidyModel {
 
     /// Sends `TrashPaths` for these rows (by `rel`). Returns false when nothing was sent.
     pub fn trash_rels(&mut self, rels: &[String], cx: &mut Context<Self>) -> bool {
-        let Some(root) = self.large.scan.as_ref().map(|s| s.root.clone()) else {
+        let Some(root) = self.large.active_root().map(Path::to_path_buf) else {
             return false;
         };
         if rels.is_empty() || self.large.trashing.is_some() {
@@ -1327,6 +1762,7 @@ impl TidyModel {
         let busy = self.cleanup.scanning.is_some()
             || self.cleanup.cleaning.is_some()
             || self.large.scanning.is_some()
+            || self.large.dup_scanning.is_some()
             || self.large.trashing.is_some()
             || self.uninstall.removing.is_some()
             || self.security.running.is_some()
@@ -1349,6 +1785,7 @@ impl TidyModel {
         let mut leaving_large = Vec::new();
         let mut leaving_uninstall = Vec::new();
         let mut refresh_disk = false;
+        let mut prune_after_duplicates = false;
         for event in batch.events {
             match event {
                 Event::ScanProgress { kind, files, .. } => match kind {
@@ -1362,6 +1799,11 @@ impl TidyModel {
                             self.large.scanning = Some(files);
                         }
                     }
+                    ScanKind::Duplicates => {
+                        if self.large.dup_scanning.is_some() {
+                            self.large.dup_scanning = Some(files);
+                        }
+                    }
                 },
                 Event::CleanupPlan(plan) => {
                     self.set_plan(plan);
@@ -1370,6 +1812,7 @@ impl TidyModel {
                 }
                 Event::LargeResult(scan) => {
                     self.large.scan = Some(scan);
+                    self.large.scan_gen = self.large.scan_gen.wrapping_add(1);
                     self.large.scanning = None;
                     self.large.selected.clear();
                     self.large.skipped.clear();
@@ -1387,9 +1830,34 @@ impl TidyModel {
                     }
                     refresh_disk = true;
                 }
+                Event::DuplicatesResult(scan) => {
+                    self.large.duplicates = Some(scan);
+                    self.large.dup_gen = self.large.dup_gen.wrapping_add(1);
+                    self.large.dup_scanning = None;
+                    self.large.dup_scanned_at = Some(now_unix(cx));
+                    let mut keep_gone = std::mem::take(&mut self.large.dup_removed_during_scan);
+                    for rel in self.large.leaving.drain() {
+                        self.large.gone.insert(rel.clone());
+                        keep_gone.insert(rel);
+                    }
+                    self.large.dup_gone = keep_gone;
+                    self.large.selected.clear();
+                    self.large.skipped.clear();
+                    self.large.notice = None;
+                    self.large.notice_leaving = None;
+                    prune_after_duplicates = true;
+                    refresh_disk = true;
+                }
+                Event::CheckupStopped => {
+                    self.checkup.running = false;
+                }
                 Event::ScanStopped { kind } => match kind {
                     ScanKind::Cleanup => self.cleanup.scanning = None,
                     ScanKind::Large => self.large.scanning = None,
+                    ScanKind::Duplicates => {
+                        self.large.dup_scanning = None;
+                        self.large.dup_removed_during_scan.clear();
+                    }
                 },
                 Event::CleanProgress { done, total } => {
                     // The running job is the oldest one sent. With none on record (the demo,
@@ -1428,6 +1896,9 @@ impl TidyModel {
                     } else if let Some(rel) = self.large.rel_of(Path::new(&id)) {
                         self.large.selected.remove(&rel);
                         self.large.skipped.remove(&rel);
+                        if self.large.dup_scanning.is_some() {
+                            self.large.dup_removed_during_scan.insert(rel.clone());
+                        }
                         self.large.leaving.insert(rel.clone());
                         leaving_large.push(rel);
                     }
@@ -1448,6 +1919,7 @@ impl TidyModel {
                         self.cleanup.skipped.insert(id, reason);
                     } else if let Some(rel) = self.large.rel_of(Path::new(&id)) {
                         self.large.leaving.remove(&rel);
+                        self.large.dup_removed_during_scan.remove(&rel);
                         self.large.selected.remove(&rel);
                         self.large.skipped.insert(rel, reason);
                     }
@@ -1532,6 +2004,11 @@ impl TidyModel {
                         self.large.scanning = None;
                         self.large.notice = Some(Notice::Error(message));
                     }
+                    "duplicates" => {
+                        self.large.dup_scanning = None;
+                        self.large.dup_removed_during_scan.clear();
+                        self.large.notice = Some(Notice::Error(message));
+                    }
                     "clean" => {
                         self.job_ended(JobOwner::Cleanup);
                         self.cleanup.cleaning = None;
@@ -1592,6 +2069,12 @@ impl TidyModel {
         }
         self.fade_out(leaving_cleanup, leaving_large, cx);
         self.fade_out_uninstall(leaving_uninstall, cx);
+        if prune_after_duplicates
+            && self.screen == Screen::Large
+            && self.large.mode == LargeMode::Duplicates
+        {
+            self.prune_missing(cx);
+        }
         self.applies += 1;
         cx.notify();
     }
@@ -1625,8 +2108,11 @@ impl TidyModel {
         }
         for rel in large {
             if self.large.leaving.remove(rel) {
-                self.large.gone.insert(rel.clone());
+                self.large.mark_removed(rel.clone());
             }
+        }
+        if !large.is_empty() {
+            self.large.clean_stale_selection_and_folder();
         }
     }
 

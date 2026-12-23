@@ -30,7 +30,9 @@ use crate::api::{Command, CoreHandle, Event, ScanKind};
 use crate::checkup::{self, CheckupOutcome, CheckupStop};
 use crate::clean::{self, NOT_IN_PLAN};
 use crate::cleanup::{CleanupProgress, load_last_cleanup, scan_cleanup};
+use crate::duplicates::{self, DuplicateOpts, DuplicateScan};
 use crate::env::Env;
+use crate::growth;
 use crate::history;
 use crate::large::{self, LargeOpts};
 use crate::memory;
@@ -80,6 +82,7 @@ pub fn start_with_sources(
         plan: None,
         cleanup_scan: None,
         large_scan: None,
+        dup_scan: None,
         job: None,
         queue: VecDeque::new(),
         memory_busy: false,
@@ -127,6 +130,10 @@ enum Done {
         /// The scan panicked.
         failed: bool,
     },
+    Duplicates {
+        scan: Option<DuplicateScan>,
+        error: Option<String>,
+    },
     Job {
         what: &'static str,
         empty_trash: bool,
@@ -157,6 +164,7 @@ struct Actor {
     /// The stop flag of the running scan of each kind.
     cleanup_scan: Option<Arc<AtomicBool>>,
     large_scan: Option<Arc<AtomicBool>>,
+    dup_scan: Option<Arc<AtomicBool>>,
     /// The stop flag of the running action.
     job: Option<Arc<AtomicBool>>,
     queue: VecDeque<Job>,
@@ -216,6 +224,7 @@ impl Actor {
         match cmd {
             Command::ScanCleanup => self.start_cleanup_scan(),
             Command::ScanLarge { record_min } => self.start_large_scan(record_min),
+            Command::ScanDuplicates { min_bytes } => self.start_duplicates_scan(min_bytes),
             Command::Clean { item_ids } => self.enqueue(Job::Clean(item_ids)),
             Command::TrashPaths { paths } => self.enqueue(Job::Trash(paths)),
             Command::EmptyTidyTrash => self.enqueue(Job::EmptyTrash),
@@ -267,8 +276,14 @@ impl Actor {
                 });
             }
             Command::Cancel => {
-                for flag in [&self.cleanup_scan, &self.large_scan].into_iter().flatten() {
+                for flag in [&self.cleanup_scan, &self.large_scan, &self.dup_scan]
+                    .into_iter()
+                    .flatten()
+                {
                     flag.store(true, Ordering::Relaxed);
+                }
+                if self.checkup_waiting.take().is_some() {
+                    self.emit(Event::CheckupStopped);
                 }
                 if let Some(stop) = &self.checkup {
                     stop.cancel.store(true, Ordering::Relaxed);
@@ -327,6 +342,16 @@ impl Actor {
                         None
                     });
                 let _ = reply.send(last);
+            }
+            Command::LatestGrowth { reply } => {
+                let paths = self.env.paths.clone();
+                let latest = tokio::task::spawn_blocking(move || growth::latest_growth(&paths))
+                    .await
+                    .unwrap_or_else(|e| {
+                        tracing::warn!("cannot read disk growth: {e}");
+                        None
+                    });
+                let _ = reply.send(latest);
             }
             Command::NextReminder { reply } => {
                 let paths = self.env.paths.clone();
@@ -439,6 +464,54 @@ impl Actor {
                 Err(_) => Done::Large {
                     scan: None,
                     failed: true,
+                },
+            });
+        });
+    }
+
+    fn start_duplicates_scan(&mut self, min_bytes: Option<u64>) {
+        if self.dup_scan.is_some() {
+            tracing::debug!("a duplicate files scan is already running");
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.dup_scan = Some(cancel.clone());
+        let root = self.env.root.clone();
+        let exclude = vec![
+            self.env.paths.data.clone(),
+            self.env.paths.cache.clone(),
+            self.env.paths.logs.clone(),
+        ];
+        let ask_system = !self.env.overridden;
+        let events = self.events.clone();
+        let done = self.done.clone();
+        let opts = DuplicateOpts {
+            min_bytes: min_bytes.unwrap_or(1024 * 1024),
+            ask_system,
+            exclude,
+            ..DuplicateOpts::default()
+        };
+        tokio::task::spawn_blocking(move || {
+            let progress = |files: u64, bytes: u64| {
+                let _ = events.send(Event::ScanProgress {
+                    kind: ScanKind::Duplicates,
+                    files,
+                    bytes,
+                    current: None,
+                });
+            };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                duplicates::scan_with_progress(&root, &opts, Some(&cancel), Some(&progress))
+            }));
+            let _ = done.send(match result {
+                Ok(Ok(scan)) => Done::Duplicates { scan, error: None },
+                Ok(Err(err)) => Done::Duplicates {
+                    scan: None,
+                    error: Some(err),
+                },
+                Err(_) => Done::Duplicates {
+                    scan: None,
+                    error: Some("The scan stopped unexpectedly.".to_string()),
                 },
             });
         });
@@ -627,6 +700,16 @@ impl Actor {
                     }),
                 }
             }
+            Done::Duplicates { scan, error } => {
+                self.dup_scan = None;
+                match (scan, error) {
+                    (Some(scan), _) => self.emit(Event::DuplicatesResult(scan)),
+                    (None, Some(msg)) => self.failed("duplicates", &msg),
+                    (None, None) => self.emit(Event::ScanStopped {
+                        kind: ScanKind::Duplicates,
+                    }),
+                }
+            }
             Done::Job {
                 what,
                 empty_trash,
@@ -760,18 +843,28 @@ impl Actor {
     /// Queued actions are dropped.
     async fn stop_all(&mut self, done_rx: &mut mpsc::UnboundedReceiver<Done>) {
         self.queue.clear();
+        self.checkup_waiting = None;
         if let Some(stop) = &self.checkup {
             stop.abort.store(true, Ordering::Relaxed);
             stop.cancel.store(true, Ordering::Relaxed);
         }
-        for flag in [&self.cleanup_scan, &self.large_scan, &self.job]
-            .into_iter()
-            .flatten()
+        for flag in [
+            &self.cleanup_scan,
+            &self.large_scan,
+            &self.dup_scan,
+            &self.job,
+        ]
+        .into_iter()
+        .flatten()
         {
             flag.store(true, Ordering::Relaxed);
         }
         let deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE;
-        while self.cleanup_scan.is_some() || self.large_scan.is_some() || self.job.is_some() {
+        while self.cleanup_scan.is_some()
+            || self.large_scan.is_some()
+            || self.dup_scan.is_some()
+            || self.job.is_some()
+        {
             match tokio::time::timeout_at(deadline, done_rx.recv()).await {
                 Ok(Some(done)) => self.finish(done),
                 Ok(None) => break,
@@ -1937,5 +2030,86 @@ mod tests {
         assert_eq!(entry.trasher, TrasherKind::Dir);
         // The folder itself stays.
         assert!(r.env.at("Library/LaunchAgents").is_dir());
+    }
+
+    #[test]
+    fn latest_growth_command_reads_two_snapshots() {
+        let r = running();
+        assert_eq!(r.rt.block_on(r.core.latest_growth()), None);
+        let mut s1 = crate::growth::DiskSnapshot {
+            at: 1_000,
+            safe_bytes: 100,
+            review_bytes: 0,
+            groups: std::collections::BTreeMap::new(),
+        };
+        s1.groups.insert(crate::model::Group::Developer, 100);
+        let mut s2 = crate::growth::DiskSnapshot {
+            at: 2_000,
+            safe_bytes: 500,
+            review_bytes: 0,
+            groups: std::collections::BTreeMap::new(),
+        };
+        s2.groups.insert(crate::model::Group::Developer, 500);
+        crate::growth::append_snapshot(&r.env.paths, &s1).unwrap();
+        crate::growth::append_snapshot(&r.env.paths, &s2).unwrap();
+
+        let growth = r.rt.block_on(r.core.latest_growth()).unwrap();
+        assert_eq!(growth.grew.len(), 1);
+        assert_eq!(growth.grew[0].group, crate::model::Group::Developer);
+        assert_eq!(growth.grew[0].delta_bytes, 400);
+    }
+
+    #[test]
+    fn scan_duplicates_command_finds_copies() {
+        let mut r = running();
+        let data = vec![0x42u8; 32_768];
+        std::fs::create_dir_all(r.env.at("Docs")).unwrap();
+        std::fs::write(r.env.at("Docs/one.bin"), &data).unwrap();
+        std::fs::write(r.env.at("Docs/two.bin"), &data).unwrap();
+
+        r.core.send(Command::ScanDuplicates {
+            min_bytes: Some(16_384),
+        });
+        let events = r.until(|e| matches!(e, Event::DuplicatesResult(_)));
+        let Some(Event::DuplicatesResult(scan)) = events.last() else {
+            unreachable!()
+        };
+        assert_eq!(scan.groups.len(), 1);
+        assert_eq!(scan.groups[0].files.len(), 2);
+    }
+
+    #[test]
+    fn cancel_clears_waiting_checkup_and_emits_checkup_stopped() {
+        struct OpenOnDrop(Arc<Gate>);
+        impl Drop for OpenOnDrop {
+            fn drop(&mut self) {
+                self.0.open();
+            }
+        }
+
+        let gate = Arc::new(Gate::default());
+        let _guard = OpenOnDrop(gate.clone());
+        let runner = Arc::new(replay());
+        let gated = Arc::new(GatedRunner {
+            gate: gate.clone(),
+            inner: runner.clone(),
+        });
+        let mut m = running_m2_with(Arc::new(FixedProbe::default()), gated, runner);
+        m.r.core.send(Command::RunSecurity {
+            include_updates: false,
+        });
+        // Queue a check up while Security is blocked at the gate, then cancel before releasing.
+        m.r.core.send(Command::RunCheckup {
+            include_updates: false,
+        });
+        m.r.core.send(Command::Cancel);
+        let events = m.r.until(|e| matches!(e, Event::CheckupStopped));
+        assert!(events.contains(&Event::CheckupStopped));
+        gate.open();
+        let rest = m.r.until(|e| matches!(e, Event::SecurityResult(_)));
+        assert!(
+            !rest.iter().any(|e| matches!(e, Event::CheckupDone { .. })),
+            "cancelled waiting check up must not start after Security ends: {rest:?}"
+        );
     }
 }

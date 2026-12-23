@@ -28,6 +28,9 @@ use crate::views::{
 use gpui_kit::base::FocusTrapElement as _;
 
 pub const EMPTY_TITLE: &str = "See what takes up space";
+pub const DUPLICATES_EMPTY_TITLE: &str = "Find duplicate files";
+pub const DUPLICATES_EMPTY_BODY: &str =
+    "Tidy compares file contents. Copies that share the same disk space are left out.";
 
 /// The body of the first-visit empty state.
 pub fn empty_body(min: u64) -> String {
@@ -66,14 +69,15 @@ pub fn large_tiles(
         .map(|r| match r {
             LargeRow::Item(e) => e.bytes as f64,
             LargeRow::Rest { bytes, .. } => *bytes as f64,
+            LargeRow::GroupHeader { .. } => 0.,
         })
         .collect();
     let places = crate::treemap::squarify(&sizes, w, h);
     rows.iter()
         .zip(places)
         .enumerate()
-        .map(|(i, (row, frac))| match row {
-            LargeRow::Item(e) => MapTile {
+        .filter_map(|(i, (row, frac))| match row {
+            LargeRow::Item(e) => Some(MapTile {
                 key: e.rel.clone(),
                 name: e.name.clone(),
                 size: format::size(e.bytes),
@@ -88,8 +92,8 @@ pub fn large_tiles(
                 group: i.min(5),
                 leaving: leaving.contains(&e.rel),
                 tag: None,
-            },
-            LargeRow::Rest { count, bytes } => MapTile {
+            }),
+            LargeRow::Rest { count, bytes } => Some(MapTile {
                 key: REST_KEY.to_string(),
                 name: format!(
                     "{} smaller {}",
@@ -102,7 +106,8 @@ pub fn large_tiles(
                 group: i.min(5),
                 leaving: false,
                 tag: None,
-            },
+            }),
+            LargeRow::GroupHeader { .. } => None,
         })
         .collect()
 }
@@ -137,6 +142,28 @@ impl LargeView {
             String::new()
         } else if !self.selected.is_empty() {
             format::selected_line(self.selected.len(), self.selected_bytes)
+        } else if self.mode == LargeMode::Duplicates {
+            let groups = self
+                .rows
+                .iter()
+                .filter(|r| matches!(r, LargeRow::GroupHeader { .. }))
+                .count();
+            let reclaimable: u64 = self
+                .rows
+                .iter()
+                .filter_map(|r| match r {
+                    LargeRow::GroupHeader {
+                        reclaimable_bytes, ..
+                    } => Some(*reclaimable_bytes),
+                    _ => None,
+                })
+                .fold(0u64, u64::saturating_add);
+            format!(
+                "{} {}, up to {} can be freed",
+                format::thousands(groups as u64),
+                if groups == 1 { "group" } else { "groups" },
+                format::size(reclaimable)
+            )
         } else {
             format!(
                 "{}, up to {}",
@@ -261,6 +288,57 @@ fn render_row(row: &LargeRow, ix: usize, t: &Theme, env: &RowEnv, cx: &mut App) 
                     )),
             )
             .into_any_element(),
+        LargeRow::GroupHeader {
+            sha256,
+            count,
+            copy_bytes,
+            reclaimable_bytes,
+        } => {
+            let select_model = env.model.clone();
+            let sha = sha256.clone();
+            div()
+                .debug_selector(|| "large-dup-group".to_string())
+                .w_full()
+                .h(px(metrics::LARGE_ROW_H))
+                .px(px(10.))
+                .gap(px(10.))
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(13.))
+                        .display(FontWeight::SEMIBOLD)
+                        .text_color(t.text)
+                        .whitespace_nowrap()
+                        .child(format!(
+                            "{count} identical copies \u{00B7} {} each",
+                            format::size(*copy_bytes)
+                        )),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(12.))
+                        .font_features(tnum())
+                        .text_color(t.text_2)
+                        .whitespace_nowrap()
+                        .child(format!("{} can be freed", format::size(*reclaimable_bytes))),
+                )
+                .child(plain_button(
+                    ("dup-extras", ix),
+                    format!("dup-extras:{ix}"),
+                    "Select extras".to_string(),
+                    true,
+                    t,
+                    move |_, cx| {
+                        let sha = sha.clone();
+                        select_model.update(cx, |m, cx| m.select_duplicate_extras(&sha, cx));
+                    },
+                ))
+                .into_any_element()
+        }
     }
 }
 
@@ -328,7 +406,9 @@ fn render_item(
             .into_any_element()
     };
 
-    let date = if folders {
+    let date = if let Some(label) = &e.copy_label {
+        label.clone()
+    } else if folders {
         if e.kind == LargeKind::Folder {
             format!("{} files", format::thousands(e.files))
         } else {
@@ -503,18 +583,24 @@ fn render_item(
 impl TidyView {
     /// Move to Trash for the ticked rows (button and Cmd-Backspace). Asks first.
     pub fn trash_selection(&mut self, cx: &mut Context<Self>) {
-        let entries = {
+        let (entries, all_copy_names) = {
             let m = self.model.read(cx);
             if m.screen != crate::app::Screen::Large {
                 return;
             }
-            let rows = m.large.rows(now_unix(cx), m.settings.not_opened_days);
-            m.large.selected_entries(&rows)
+            let rows = m.large.rows_rc(now_unix(cx), m.settings.not_opened_days);
+            (
+                m.large.selected_entries(&rows),
+                m.large.all_copies_selected_names(&rows),
+            )
         };
         if entries.is_empty() {
             return;
         }
-        self.open_dialog(DialogSpec::trash(&entries), cx);
+        self.open_dialog(
+            DialogSpec::trash_with_warning(&entries, &all_copy_names),
+            cx,
+        );
     }
 
     /// The hover trash button: selects that single row and opens the same dialog.
@@ -610,7 +696,7 @@ impl TidyView {
     pub(crate) fn large_snapshot(&self, cx: &App, now: u64) -> LargeView {
         let m = self.model.read(cx);
         let l = &m.large;
-        let rows = l.rows(now, m.settings.not_opened_days);
+        let rows = l.rows_rc(now, m.settings.not_opened_days);
         let items: Vec<&LargeEntry> = rows
             .iter()
             .filter_map(|r| match r {
@@ -619,9 +705,26 @@ impl TidyView {
             })
             .collect();
         let selected_entries = l.selected_entries(&rows);
+        let (has_scan, scanning, scanned_at, root) = match l.mode {
+            LargeMode::Duplicates => (
+                l.duplicates.is_some(),
+                l.dup_scanning,
+                l.dup_scanned_at,
+                l.duplicates
+                    .as_ref()
+                    .map(|d| d.root.clone())
+                    .unwrap_or_default(),
+            ),
+            LargeMode::Files | LargeMode::Folders => (
+                l.scan.is_some(),
+                l.scanning,
+                l.scan.as_ref().map(|s| s.scanned_at),
+                l.scan.as_ref().map(|s| s.root.clone()).unwrap_or_default(),
+            ),
+        };
         LargeView {
-            has_scan: l.scan.is_some(),
-            scanning: l.scanning,
+            has_scan,
+            scanning,
             mode: l.mode,
             filter: l.filter,
             min: l.min,
@@ -630,15 +733,15 @@ impl TidyView {
             selected_bytes: selected_entries.iter().map(|e| e.bytes).sum(),
             total_bytes: items.iter().map(|e| e.bytes).sum(),
             item_count: items.len(),
-            scanned_at: l.scan.as_ref().map(|s| s.scanned_at),
+            scanned_at,
             notice: l.notice.clone(),
             notice_leaving: l.notice_leaving.clone(),
-            root: l.scan.as_ref().map(|s| s.root.clone()).unwrap_or_default(),
+            root,
             now,
             not_opened_days: m.settings.not_opened_days,
             skipped: l.skipped.clone(),
             leaving: l.leaving.clone(),
-            rows: Rc::new(rows),
+            rows,
         }
     }
 
@@ -657,9 +760,11 @@ impl TidyView {
             let threshold_view = view.clone();
             let mode_a = model.clone();
             let mode_b = model.clone();
+            let mode_c = model.clone();
             let filter_a = model.clone();
             let filter_b = model.clone();
             let scanning = snap.scanning;
+            let current_mode = snap.mode;
             if let Some(files) = scanning {
                 self.scanning_controls(
                     t,
@@ -670,7 +775,7 @@ impl TidyView {
                     cx,
                 )
                 .into_any_element()
-            } else if snap.has_scan {
+            } else {
                 let threshold_label = snap.threshold_label();
                 let (button_fill, shadow) = (t.button_fill(), t.button_shadow());
                 let (text, text_2) = (t.text, t.text_2);
@@ -678,7 +783,7 @@ impl TidyView {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .when(snap.mode == LargeMode::Files, |d| {
+                    .when(snap.has_scan && snap.mode == LargeMode::Files, |d| {
                         d.child(segmented(
                             "large-filter",
                             vec![
@@ -706,8 +811,8 @@ impl TidyView {
                             t,
                         ))
                     })
-                    // Files | Folders sits right of the filter, so hiding the filter in Folders
-                    // mode does not move the control that was just clicked.
+                    // Files | Folders | Duplicates sits right of the filter, so hiding the filter
+                    // does not move the control that was just clicked.
                     .child(segmented(
                         "large-mode",
                         vec![
@@ -727,57 +832,72 @@ impl TidyView {
                                     mode_b.update(cx, |m, cx| m.set_mode(LargeMode::Folders, cx));
                                 }),
                             },
+                            Segment {
+                                label: "Duplicates",
+                                selected: snap.mode == LargeMode::Duplicates,
+                                selector: "mode-duplicates".to_string(),
+                                on_click: Box::new(move |_, cx| {
+                                    mode_c
+                                        .update(cx, |m, cx| m.set_mode(LargeMode::Duplicates, cx));
+                                }),
+                            },
                         ],
                         t,
                     ))
-                    .child(
-                        div()
-                            .id("threshold")
-                            .debug_selector(|| "threshold".to_string())
-                            .flex_none()
-                            .h(px(24.))
-                            .pl(px(10.))
-                            .pr(px(6.))
-                            .gap(px(4.))
-                            .rounded(px(6.))
-                            .bg(button_fill)
-                            .shadow(shadow)
-                            .flex()
-                            .items_center()
-                            .text_size(px(12.))
-                            .display(FontWeight::SEMIBOLD)
-                            .font_features(tnum())
-                            .text_color(text)
-                            .whitespace_nowrap()
-                            .cursor_pointer()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(move |ev, window, cx| {
-                                let at = crate::views::click_anchor(ev, window);
-                                let _ = threshold_view.update(cx, |v, cx| {
-                                    v.threshold_menu = Some(at);
-                                    cx.notify();
+                    .when(snap.has_scan, |d| {
+                        d.child(
+                            div()
+                                .id("threshold")
+                                .debug_selector(|| "threshold".to_string())
+                                .flex_none()
+                                .h(px(24.))
+                                .pl(px(10.))
+                                .pr(px(6.))
+                                .gap(px(4.))
+                                .rounded(px(6.))
+                                .bg(button_fill)
+                                .shadow(shadow)
+                                .flex()
+                                .items_center()
+                                .text_size(px(12.))
+                                .display(FontWeight::SEMIBOLD)
+                                .font_features(tnum())
+                                .text_color(text)
+                                .whitespace_nowrap()
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(move |ev, window, cx| {
+                                    let at = crate::views::click_anchor(ev, window);
+                                    let _ = threshold_view.update(cx, |v, cx| {
+                                        v.threshold_menu = Some(at);
+                                        cx.notify();
+                                    });
+                                })
+                                .key_stop_with(t, t.button_shadow())
+                                .child(threshold_label)
+                                .child(
+                                    Icon::new(IconName::ChevronsUpDown)
+                                        .size(px(12.))
+                                        .text_color(text_2),
+                                ),
+                        )
+                        .child(icon_button(
+                            "large-rescan",
+                            "large-rescan".to_string(),
+                            IconName::RefreshCw,
+                            t,
+                            move |_, cx| {
+                                rescan_model.update(cx, |m, cx| {
+                                    if current_mode == LargeMode::Duplicates {
+                                        m.scan_duplicates(cx);
+                                    } else {
+                                        m.scan_large(cx);
+                                    }
                                 });
-                            })
-                            .key_stop_with(t, t.button_shadow())
-                            .child(threshold_label)
-                            .child(
-                                Icon::new(IconName::ChevronsUpDown)
-                                    .size(px(12.))
-                                    .text_color(text_2),
-                            ),
-                    )
-                    .child(icon_button(
-                        "large-rescan",
-                        "large-rescan".to_string(),
-                        IconName::RefreshCw,
-                        t,
-                        move |_, cx| {
-                            rescan_model.update(cx, |m, cx| m.scan_large(cx));
-                        },
-                    ))
+                            },
+                        ))
+                    })
                     .into_any_element()
-            } else {
-                div().into_any_element()
             }
         };
         // In Folders mode the breadcrumb stays put under the toolbar, so the scrolled edge is
@@ -817,23 +937,41 @@ impl TidyView {
         let items_empty = snap.item_count == 0 && snap.rows.is_empty();
         let body: AnyElement = if !snap.has_scan {
             let scan_model = model.clone();
-            self.empty_state(
-                t,
-                IconName::HardDrive,
-                EMPTY_TITLE,
-                empty_body(snap.min),
-                "Scan Home Folder",
-                move |_, cx| {
-                    scan_model.update(cx, |m, cx| m.scan_large(cx));
-                },
-            )
-            .into_any_element()
+            if snap.mode == LargeMode::Duplicates {
+                self.empty_state(
+                    t,
+                    IconName::HardDrive,
+                    DUPLICATES_EMPTY_TITLE,
+                    DUPLICATES_EMPTY_BODY.to_string(),
+                    "Scan for Duplicates",
+                    move |_, cx| {
+                        scan_model.update(cx, |m, cx| m.scan_duplicates(cx));
+                    },
+                )
+                .into_any_element()
+            } else {
+                self.empty_state(
+                    t,
+                    IconName::HardDrive,
+                    EMPTY_TITLE,
+                    empty_body(snap.min),
+                    "Scan Home Folder",
+                    move |_, cx| {
+                        scan_model.update(cx, |m, cx| m.scan_large(cx));
+                    },
+                )
+                .into_any_element()
+            }
         } else if items_empty {
             let body = match (snap.mode, snap.filter) {
                 (LargeMode::Files, LargeFilter::NotOpened) => format!(
                     "Nothing over {} has gone unopened for {} days.",
                     format::size(snap.min),
                     snap.not_opened_days
+                ),
+                (LargeMode::Duplicates, _) => format!(
+                    "No independent duplicate files over {} found. Lower the size to see more.",
+                    format::size(snap.min)
                 ),
                 _ => format!(
                     "Nothing here is over {}. Lower the size to see more.",
@@ -1238,6 +1376,7 @@ mod tests {
             .map(|r| match r {
                 LargeRow::Item(e) => e.rel.clone(),
                 LargeRow::Rest { count, .. } => format!("rest:{count}"),
+                LargeRow::GroupHeader { count, .. } => format!("group:{count}"),
             })
             .collect()
     }
@@ -1377,5 +1516,105 @@ mod tests {
         assert!(empty_body(500 * MB).contains("over 500 MB"));
         assert!(empty_body(1_000 * MB).contains("over 1 GB"));
         assert!(!empty_body(1).contains('\u{2014}'));
+    }
+
+    #[test]
+    fn trashing_folder_hides_descendants_and_subtracts_ancestor_bytes() {
+        let mut l = state();
+        l.min = 100 * MB;
+        // Trash the Library folder: its descendant file in Files mode disappears too.
+        l.gone.insert("Library".into());
+        assert!(
+            !rels(&l.rows(NOW, 90))
+                .contains(&"Library/Application Support/Models/big.bin".to_string())
+        );
+        assert_eq!(l.item_count(), Some(3));
+
+        // Trash only a 500 MB child inside Library (700 MB): Library shrinks to 200 MB in Folders mode.
+        let mut l2 = state();
+        l2.scan.as_mut().unwrap().tree.children[1].children[0].bytes_alloc = 500 * MB;
+        l2.min = 100 * MB;
+        l2.mode = LargeMode::Folders;
+        l2.gone.insert("Library/Application Support".into());
+        let rows = l2.rows(NOW, 90);
+        let lib = rows
+            .iter()
+            .find_map(|r| match r {
+                LargeRow::Item(e) if e.rel == "Library" => Some(e),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(lib.bytes, 200 * MB);
+    }
+
+    #[test]
+    fn rows_rc_caches_and_invalidates_on_change() {
+        let mut l = state();
+        let a = l.rows_rc(NOW, 90);
+        let b = l.rows_rc(NOW, 90);
+        assert!(Rc::ptr_eq(&a, &b));
+        l.min = 100 * MB;
+        let c = l.rows_rc(NOW, 90);
+        assert!(!Rc::ptr_eq(&a, &c));
+        assert_eq!(c.len(), 4);
+    }
+
+    #[test]
+    fn duplicates_mode_lists_groups_warns_on_all_copies_and_hides_trashed_copy() {
+        use tidy_core::duplicates::{DuplicateFile, DuplicateGroup, DuplicateScan};
+
+        let mut l = LargeState::new(10 * MB);
+        l.mode = LargeMode::Duplicates;
+        l.duplicates = Some(DuplicateScan {
+            root: PathBuf::from("/Users/demo"),
+            min_bytes: 10 * MB,
+            files_scanned: 10,
+            clones_skipped: 0,
+            hardlinks_skipped: 0,
+            reclaimable_bytes: 20 * MB,
+            groups: vec![DuplicateGroup {
+                sha256: "abc".into(),
+                bytes_logical: 20 * MB,
+                bytes_alloc: 20 * MB,
+                reclaimable_bytes: 20 * MB,
+                files: vec![
+                    DuplicateFile {
+                        path: PathBuf::from("/Users/demo/a.bin"),
+                        rel: "a.bin".into(),
+                        bytes_alloc: 20 * MB,
+                        bytes_logical: 20 * MB,
+                        dev: 1,
+                        ino: 1,
+                        physical_offset: Some(100),
+                        has_shared_sibling: false,
+                        external_hardlink: false,
+                    },
+                    DuplicateFile {
+                        path: PathBuf::from("/Users/demo/b.bin"),
+                        rel: "b.bin".into(),
+                        bytes_alloc: 20 * MB,
+                        bytes_logical: 20 * MB,
+                        dev: 1,
+                        ino: 2,
+                        physical_offset: Some(200),
+                        has_shared_sibling: false,
+                        external_hardlink: false,
+                    },
+                ],
+            }],
+        });
+
+        let rows = l.rows(NOW, 90);
+        assert_eq!(rels(&rows), ["group:2", "a.bin", "b.bin"]);
+        l.selected.insert("a.bin".into());
+        assert!(!l.all_copies_selected(&rows));
+        l.selected.insert("b.bin".into());
+        assert!(l.all_copies_selected(&rows));
+        assert_eq!(l.all_copies_selected_names(&rows), ["a.bin"]);
+
+        // Trashing one copy leaves only 1 copy, so the group disappears even if `gone` clears.
+        l.dup_gone.insert("a.bin".into());
+        l.gone.clear();
+        assert!(l.rows(NOW, 90).is_empty());
     }
 }

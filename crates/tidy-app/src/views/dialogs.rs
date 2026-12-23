@@ -7,6 +7,8 @@
 //! state and the tests can see what it says. What a dialog asks for is plain data
 //! ([`DialogSpec`]); the view turns a confirm into a `Command`.
 
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use tidy_core::model::{Class, Item as CleanItem, TrashSummary};
@@ -77,6 +79,8 @@ pub struct DialogSpec {
     pub kind: DialogKind,
     pub title: String,
     pub body: Option<String>,
+    /// Prominent warning shown with an alert icon above the item list.
+    pub warning: Option<String>,
     /// (name, size) per item.
     pub rows: Vec<(String, String)>,
     pub notes: Vec<String>,
@@ -137,6 +141,7 @@ impl DialogSpec {
             kind: DialogKind::CleanReview,
             title: "Move these to the Trash?".to_string(),
             body: Some("You can put them back from the Trash until you empty it.".to_string()),
+            warning: None,
             rows: review
                 .iter()
                 .map(|i| (i.name.clone(), format::size(i.bytes_alloc)))
@@ -151,7 +156,23 @@ impl DialogSpec {
     /// The dialog for Move to Trash on Large files. Large files are user data, so every move
     /// asks first, even for one item (C14).
     pub fn trash(entries: &[LargeEntry]) -> DialogSpec {
+        Self::trash_with_warning(entries, &[])
+    }
+
+    /// Like [`DialogSpec::trash`], showing full `~/` paths for duplicate copies and a prominent
+    /// warning when every copy of one or more duplicate groups is selected.
+    pub fn trash_with_warning(entries: &[LargeEntry], all_copy_names: &[String]) -> DialogSpec {
         let total: u64 = entries.iter().map(|e| e.bytes).sum();
+        let warning = match all_copy_names {
+            [] => None,
+            [one] => Some(format!(
+                "This removes every copy of {one}. Leave one unticked to keep it."
+            )),
+            many => Some(format!(
+                "This removes every copy of {} duplicate files. Leave one unticked to keep each.",
+                many.len()
+            )),
+        };
         let mut notes = Vec::new();
         if entries.iter().any(|e| e.app_data) {
             notes.push(APP_DATA_NOTE.to_string());
@@ -159,11 +180,18 @@ impl DialogSpec {
         if total > CLONE_NOTE_MIN {
             notes.push(CLONE_NOTE.to_string());
         }
+        let label_for = |e: &LargeEntry| {
+            if e.duplicate_group.is_some() {
+                format::middle_truncate(&format!("~/{}", e.rel), 32)
+            } else {
+                e.name.clone()
+            }
+        };
         let receipt = Receipt {
             count_line: format::items(entries.len()),
             lines: entries
                 .iter()
-                .map(|e| (e.name.clone(), format::size(e.bytes)))
+                .map(|e| (label_for(e), format::size(e.bytes)))
                 .collect(),
             total: format::size(total),
         };
@@ -177,9 +205,10 @@ impl DialogSpec {
                 format!("Move these {} items to the Trash?", entries.len())
             },
             body: Some("You can put them back from the Trash until you empty it.".to_string()),
+            warning,
             rows: entries
                 .iter()
-                .map(|e| (e.name.clone(), format::size(e.bytes)))
+                .map(|e| (label_for(e), format::size(e.bytes)))
                 .collect(),
             notes,
             confirm: "Move to Trash".to_string(),
@@ -195,6 +224,7 @@ impl DialogSpec {
             kind: DialogKind::ClearFileCache,
             title: "Clear the file cache?".to_string(),
             body: Some(FILE_CACHE_BODY.to_string()),
+            warning: None,
             rows: cache
                 .map(|b| vec![("File cache now".to_string(), format::size(b))])
                 .unwrap_or_default(),
@@ -211,6 +241,7 @@ impl DialogSpec {
             kind: DialogKind::ForceQuit { id: id.to_string() },
             title: format!("Force Quit {name}?"),
             body: Some(format!("Unsaved changes in {name} will be lost.")),
+            warning: None,
             rows: Vec::new(),
             notes: Vec::new(),
             confirm: "Force Quit".to_string(),
@@ -230,6 +261,7 @@ impl DialogSpec {
             body: Some(format!(
                 "Tidy moves the launch agent file for {label} to the Trash. The program it starts stays where it is. You can put the file back from the Trash until you empty it."
             )),
+            warning: None,
             rows: Vec::new(),
             notes: Vec::new(),
             confirm: "Move to Trash".to_string(),
@@ -248,6 +280,7 @@ impl DialogSpec {
                 format::items(summary.items as usize),
                 format::size(summary.bytes)
             )),
+            warning: None,
             rows: Vec::new(),
             notes: Vec::new(),
             confirm: "Empty Trash".to_string(),
@@ -505,6 +538,31 @@ pub fn render_dialog(
                 .text_color(t.text)
                 .child(spec.title.clone()),
         )
+        .children(spec.warning.as_ref().map(|warn| {
+            div()
+                .debug_selector(|| "dialog-warning".to_string())
+                .flex()
+                .items_start()
+                .gap(px(8.))
+                .px(px(10.))
+                .py(px(8.))
+                .rounded(px(8.))
+                .bg(t.row_hover)
+                .child(
+                    Icon::new(IconName::TriangleAlert)
+                        .size(px(15.))
+                        .text_color(t.warning),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(13.))
+                        .line_height(px(18.))
+                        .display(FontWeight::SEMIBOLD)
+                        .text_color(t.warning)
+                        .child(warn.clone()),
+                )
+        }))
         .children(spec.receipt.as_ref().map(|r| receipt_body(r, t)))
         .children(
             spec.body
@@ -622,6 +680,8 @@ mod tests {
             files: 0,
             share: None,
             drill: false,
+            duplicate_group: None,
+            copy_label: None,
         }
     }
 

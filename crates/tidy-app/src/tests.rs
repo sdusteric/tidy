@@ -3919,7 +3919,7 @@ fn tab_scrolls_a_long_list_to_reach_every_row(cx: &mut TestAppContext) {
 #[::gpui::test]
 fn large_files_controls_come_in_reading_order(cx: &mut TestAppContext) {
     let (_h, _view, cx) = open_with_scan(cx);
-    let walk = tab_walk(cx, 18);
+    let walk = tab_walk(cx, 19);
     assert_eq!(
         walk[6..],
         [
@@ -3928,6 +3928,7 @@ fn large_files_controls_come_in_reading_order(cx: &mut TestAppContext) {
             "large-filter-1",
             "large-mode-0",
             "large-mode-1",
+            "large-mode-2",
             "threshold",
             "large-rescan",
             // Then the first rows: checkbox, Reveal, Move to Trash.
@@ -4547,4 +4548,100 @@ fn a_canceled_password_prompt_leaves_no_notice(cx: &mut TestAppContext) {
         model(cx).read_with(cx, |m, _| m.memory.notice.clone()),
         Some(Notice::Error("macOS didn't clear the file cache.".into()))
     );
+}
+
+#[::gpui::test]
+fn trashing_a_duplicate_during_rescan_keeps_it_hidden_when_result_arrives(cx: &mut TestAppContext) {
+    use crate::app::LargeRow;
+    use tidy_core::duplicates::{DuplicateFile, DuplicateGroup, DuplicateScan};
+
+    let h = setup(cx);
+    let (_view, cx) = open_main(cx);
+    let m = model(cx);
+    let make_scan = || DuplicateScan {
+        root: PathBuf::from("/fake"),
+        min_bytes: MB,
+        files_scanned: 3,
+        clones_skipped: 0,
+        hardlinks_skipped: 0,
+        reclaimable_bytes: 1200 * MB,
+        groups: vec![DuplicateGroup {
+            sha256: "abc123".into(),
+            bytes_logical: 600 * MB,
+            bytes_alloc: 600 * MB,
+            reclaimable_bytes: 1200 * MB,
+            files: vec![
+                DuplicateFile {
+                    path: PathBuf::from("/fake/Downloads/clip.mov"),
+                    rel: "Downloads/clip.mov".into(),
+                    bytes_alloc: 600 * MB,
+                    bytes_logical: 600 * MB,
+                    dev: 1,
+                    ino: 101,
+                    physical_offset: Some(1000),
+                    has_shared_sibling: false,
+                    external_hardlink: false,
+                },
+                DuplicateFile {
+                    path: PathBuf::from("/fake/Desktop/clip.mov"),
+                    rel: "Desktop/clip.mov".into(),
+                    bytes_alloc: 600 * MB,
+                    bytes_logical: 600 * MB,
+                    dev: 1,
+                    ino: 102,
+                    physical_offset: Some(2000),
+                    has_shared_sibling: false,
+                    external_hardlink: false,
+                },
+                DuplicateFile {
+                    path: PathBuf::from("/fake/Movies/clip.mov"),
+                    rel: "Movies/clip.mov".into(),
+                    bytes_alloc: 600 * MB,
+                    bytes_logical: 600 * MB,
+                    dev: 1,
+                    ino: 103,
+                    physical_offset: Some(3000),
+                    has_shared_sibling: false,
+                    external_hardlink: false,
+                },
+            ],
+        }],
+    };
+
+    m.update(cx, |m, cx| {
+        m.select_screen(Screen::Large, cx);
+        m.set_mode(LargeMode::Duplicates, cx);
+    });
+    push(&h, cx, vec![Event::DuplicatesResult(make_scan())]);
+
+    // Start a rescan, then trash copy A while the rescan is still running.
+    m.update(cx, |m, cx| m.scan_duplicates(cx));
+    push(
+        &h,
+        cx,
+        vec![Event::ItemTrashed {
+            id: "/fake/Downloads/clip.mov".into(),
+            trash_path: Some(PathBuf::from("/fake/.Trash/clip.mov")),
+        }],
+    );
+
+    // Rescan finishes with a stale snapshot that still contains all three copies.
+    push(&h, cx, vec![Event::DuplicatesResult(make_scan())]);
+
+    let (rows, all_copies_on_remaining) = m.update(cx, |m, cx| {
+        m.toggle_select("Desktop/clip.mov", cx);
+        m.toggle_select("Movies/clip.mov", cx);
+        let rows = m.large.rows(NOW, 90);
+        let warn = m.large.all_copies_selected_names(&rows);
+        (rows, warn)
+    });
+    let rels: Vec<&str> = rows
+        .iter()
+        .filter_map(|r| match r {
+            LargeRow::Item(e) => Some(e.rel.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rels, vec!["Desktop/clip.mov", "Movies/clip.mov"]);
+    assert_eq!(all_copies_on_remaining, vec!["clip.mov".to_string()]);
 }

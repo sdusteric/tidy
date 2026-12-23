@@ -16,6 +16,8 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::duplicates::DuplicateScan;
+use crate::growth::DiskGrowth;
 use crate::model::{
     Checkup, HistoryEntry, LargeScan, MemorySnapshot, Plan, RunningSet, SecurityReport,
 };
@@ -30,6 +32,7 @@ use crate::uninstall::{AppList, UninstallPlan};
 pub enum ScanKind {
     Cleanup,
     Large,
+    Duplicates,
 }
 
 /// Sent to the core.
@@ -43,6 +46,9 @@ pub enum Command {
     /// [`crate::model::LARGE_RECORD_MIN`] (50 MB, C13). tidyctl passes a smaller value for
     /// `--min-mb` below that.
     ScanLarge { record_min: Option<u64> },
+    /// Scan the home folder for clone-aware and hardlink-aware duplicate files. Answered with
+    /// [`Event::DuplicatesResult`]. `min_bytes` defaults to 1 MB when None.
+    ScanDuplicates { min_bytes: Option<u64> },
     /// Move these items of the last Cleanup plan to the Trash, re-checking each one right
     /// before its move. Answered with progress, one [`Event::ItemTrashed`] or
     /// [`Event::ItemSkipped`] per id, then [`Event::CleanDone`].
@@ -99,6 +105,10 @@ pub enum Command {
     LastCheckup {
         reply: oneshot::Sender<Option<Checkup>>,
     },
+    /// Growth between the last two recorded check up snapshots, if at least two exist.
+    LatestGrowth {
+        reply: oneshot::Sender<Option<DiskGrowth>>,
+    },
     /// When the weekly reminder should fire: 10:00 local time seven days after the last
     /// check up (see [`crate::reminder::next_reminder`]). The app asks on launch when the
     /// reminder is on, and reschedules its single notification with the answer.
@@ -151,6 +161,10 @@ pub enum Event {
     CleanupPlan(Plan),
     /// A Large files scan finished.
     LargeResult(LargeScan),
+    /// A duplicate files scan finished.
+    DuplicatesResult(DuplicateScan),
+    /// A queued check up was cancelled before it started.
+    CheckupStopped,
     /// A scan was cancelled before it finished. The previous result stays valid.
     ScanStopped { kind: ScanKind },
     /// `done` of `total` items of a clean or trash have been handled.
@@ -231,6 +245,16 @@ impl CoreHandle {
     pub async fn last_checkup(&self) -> Option<Checkup> {
         let (reply, rx) = oneshot::channel();
         if self.send(Command::LastCheckup { reply }) {
+            rx.await.ok().flatten()
+        } else {
+            None
+        }
+    }
+
+    /// Asks the core for disk growth between the last two check ups. None when fewer than two exist.
+    pub async fn latest_growth(&self) -> Option<DiskGrowth> {
+        let (reply, rx) = oneshot::channel();
+        if self.send(Command::LatestGrowth { reply }) {
             rx.await.ok().flatten()
         } else {
             None

@@ -12,6 +12,7 @@ use std::os::fd::AsRawFd;
 use std::os::macos::fs::MetadataExt as MacMetadataExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -79,6 +80,10 @@ pub struct DuplicateFile {
     pub ino: u64,
     pub physical_offset: Option<i64>,
     pub has_shared_sibling: bool,
+    /// True when this inode has hard links outside the scanned tree, so removing it will not free
+    /// its disk blocks.
+    #[serde(default)]
+    pub external_hardlink: bool,
 }
 
 /// One set of identical distinct-storage files sharing a SHA-256 digest.
@@ -141,7 +146,20 @@ fn read_retry(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
     }
 }
 
-fn sha256_regular(path: &Path, dev: u64, ino: u64, limit: Option<usize>) -> io::Result<[u8; 32]> {
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
+fn sha256_regular(
+    path: &Path,
+    dev: u64,
+    ino: u64,
+    limit: Option<usize>,
+    cancel: Option<&AtomicBool>,
+) -> io::Result<Option<[u8; 32]>> {
+    if is_cancelled(cancel) {
+        return Ok(None);
+    }
     let mut file = open_verified_regular(path, dev, ino)?;
     let mut ctx = CcSha256Ctx::default();
     unsafe {
@@ -150,6 +168,9 @@ fn sha256_regular(path: &Path, dev: u64, ino: u64, limit: Option<usize>) -> io::
     let mut buf = vec![0u8; CHUNK_BYTES];
     let mut remaining = limit.unwrap_or(usize::MAX);
     while remaining > 0 {
+        if is_cancelled(cancel) {
+            return Ok(None);
+        }
         let want = remaining.min(buf.len());
         let n = read_retry(&mut file, &mut buf[..want])?;
         if n == 0 {
@@ -165,7 +186,7 @@ fn sha256_regular(path: &Path, dev: u64, ino: u64, limit: Option<usize>) -> io::
     unsafe {
         CC_SHA256_Final(out.as_mut_ptr(), &mut ctx);
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 fn hex_lower(digest: &[u8; 32]) -> String {
@@ -258,7 +279,9 @@ fn collect_candidates(
     root: &Path,
     opts: &DuplicateOpts,
     min_bytes: u64,
-) -> Result<(PathBuf, u64, Vec<Candidate>), String> {
+    cancel: Option<&AtomicBool>,
+    progress: Option<&dyn Fn(u64, u64)>,
+) -> Result<Option<(PathBuf, u64, Vec<Candidate>)>, String> {
     let root_meta =
         fs::symlink_metadata(root).map_err(|_| format!("cannot read root: {}", root.display()))?;
     if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
@@ -293,10 +316,14 @@ fn collect_candidates(
     let is_excluded = |path: &Path| canon_excludes.iter().any(|ex| path.starts_with(ex));
 
     let mut files_scanned = 0u64;
+    let mut bytes_scanned = 0u64;
     let mut candidates = Vec::new();
     let mut visited_dirs = HashSet::new();
 
     while let Some(dir) = stack.pop() {
+        if is_cancelled(cancel) {
+            return Ok(None);
+        }
         if is_excluded(&dir) {
             continue;
         }
@@ -325,6 +352,9 @@ fn collect_candidates(
             continue;
         };
         for entry in entries.flatten() {
+            if is_cancelled(cancel) {
+                return Ok(None);
+            }
             let path = entry.path();
             if is_excluded(&path)
                 || is_denied(&canon_root, &path)
@@ -351,6 +381,12 @@ fn collect_candidates(
             files_scanned += 1;
             let bytes_alloc = meta.blocks().saturating_mul(512);
             let bytes_logical = meta.len();
+            bytes_scanned = bytes_scanned.saturating_add(bytes_alloc);
+            if files_scanned.is_multiple_of(256)
+                && let Some(cb) = progress
+            {
+                cb(files_scanned, bytes_scanned);
+            }
             if bytes_alloc >= min_bytes && bytes_logical >= min_bytes {
                 let rel = path
                     .strip_prefix(&canon_root)
@@ -372,7 +408,10 @@ fn collect_candidates(
         }
     }
 
-    Ok((canon_root, files_scanned, candidates))
+    if let Some(cb) = progress {
+        cb(files_scanned, bytes_scanned);
+    }
+    Ok(Some((canon_root, files_scanned, candidates)))
 }
 
 fn dedup_hardlinks(mut bucket: Vec<Candidate>, hardlinks_skipped: &mut u64) -> Vec<Candidate> {
@@ -426,6 +465,7 @@ fn dedup_clones(files: Vec<Candidate>, clones_skipped: &mut u64) -> Vec<ExtentCl
                 ino: item.ino,
                 physical_offset: sig.map(|s| s.0),
                 has_shared_sibling: item.has_shared_sibling,
+                external_hardlink: item.external_hardlink,
             },
             external_hardlink: item.external_hardlink,
         });
@@ -436,26 +476,60 @@ fn dedup_clones(files: Vec<Candidate>, clones_skipped: &mut u64) -> Vec<ExtentCl
 fn group_by_digest(
     unique_inodes: Vec<Candidate>,
     clones_skipped: &mut u64,
-) -> Vec<([u8; 32], Vec<ExtentCluster>)> {
+    cancel: Option<&AtomicBool>,
+    hashed: &mut u64,
+    files_scanned: u64,
+    progress: Option<&dyn Fn(u64, u64)>,
+) -> Option<Vec<([u8; 32], Vec<ExtentCluster>)>> {
     let mut by_prefix: BTreeMap<[u8; 32], Vec<Candidate>> = BTreeMap::new();
     for item in unique_inodes {
-        if let Ok(prefix) = sha256_regular(&item.path, item.dev, item.ino, Some(PREFIX_BYTES)) {
-            by_prefix.entry(prefix).or_default().push(item);
+        if is_cancelled(cancel) {
+            return None;
+        }
+        match sha256_regular(&item.path, item.dev, item.ino, Some(PREFIX_BYTES), cancel) {
+            Ok(Some(prefix)) => {
+                *hashed = hashed.saturating_add(1);
+                if (*hashed).is_multiple_of(32)
+                    && let Some(cb) = progress
+                {
+                    cb(files_scanned, *hashed);
+                }
+                by_prefix.entry(prefix).or_default().push(item);
+            }
+            Ok(None) => return None,
+            Err(_) => {}
         }
     }
 
     let mut out = Vec::new();
     for (_, prefix_bucket) in by_prefix {
+        if is_cancelled(cancel) {
+            return None;
+        }
         if prefix_bucket.len() < 2 {
             continue;
         }
         let mut by_full: BTreeMap<[u8; 32], Vec<Candidate>> = BTreeMap::new();
         for item in prefix_bucket {
-            if let Ok(full) = sha256_regular(&item.path, item.dev, item.ino, None) {
-                by_full.entry(full).or_default().push(item);
+            if is_cancelled(cancel) {
+                return None;
+            }
+            match sha256_regular(&item.path, item.dev, item.ino, None, cancel) {
+                Ok(Some(full)) => {
+                    *hashed = hashed.saturating_add(1);
+                    if let Some(cb) = progress {
+                        cb(files_scanned, *hashed);
+                    }
+                    by_full.entry(full).or_default().push(item);
+                }
+                Ok(None) => return None,
+                Err(_) => {}
             }
         }
         for (digest, verified) in by_full {
+            if is_cancelled(cancel) {
+                return None;
+            }
             if verified.len() < 2 {
                 continue;
             }
@@ -468,14 +542,30 @@ fn group_by_digest(
             out.push((digest, distinct));
         }
     }
-    out
+    Some(out)
 }
 
 /// Scans `root` for duplicate regular files with distinct physical disk storage, failing on invalid
 /// roots or subdirectories.
 pub fn scan_checked(root: &Path, opts: &DuplicateOpts) -> Result<DuplicateScan, String> {
+    scan_with_progress(root, opts, None, None)
+        .map(|opt| opt.expect("uncancelled duplicate scan always returns Some"))
+}
+
+/// Like [`scan_checked`], with cooperative cancellation and progress callbacks (`files`, `bytes`).
+/// Returns `Ok(None)` when cancelled.
+pub fn scan_with_progress(
+    root: &Path,
+    opts: &DuplicateOpts,
+    cancel: Option<&AtomicBool>,
+    progress: Option<&dyn Fn(u64, u64)>,
+) -> Result<Option<DuplicateScan>, String> {
     let min_bytes = opts.min_bytes.max(1);
-    let (canon_root, files_scanned, candidates) = collect_candidates(root, opts, min_bytes)?;
+    let Some((canon_root, files_scanned, candidates)) =
+        collect_candidates(root, opts, min_bytes, cancel, progress)?
+    else {
+        return Ok(None);
+    };
 
     let mut by_size: BTreeMap<u64, Vec<Candidate>> = BTreeMap::new();
     for candidate in candidates {
@@ -487,9 +577,13 @@ pub fn scan_checked(root: &Path, opts: &DuplicateOpts) -> Result<DuplicateScan, 
 
     let mut hardlinks_skipped = 0u64;
     let mut clones_skipped = 0u64;
+    let mut hashed = 0u64;
     let mut groups = Vec::new();
 
     for (bytes_logical, bucket) in by_size {
+        if is_cancelled(cancel) {
+            return Ok(None);
+        }
         if bucket.len() < 2 {
             continue;
         }
@@ -497,7 +591,17 @@ pub fn scan_checked(root: &Path, opts: &DuplicateOpts) -> Result<DuplicateScan, 
         if unique_inodes.len() < 2 {
             continue;
         }
-        for (digest, clusters) in group_by_digest(unique_inodes, &mut clones_skipped) {
+        let Some(digests) = group_by_digest(
+            unique_inodes,
+            &mut clones_skipped,
+            cancel,
+            &mut hashed,
+            files_scanned,
+            progress,
+        ) else {
+            return Ok(None);
+        };
+        for (digest, clusters) in digests {
             let max_alloc = clusters
                 .iter()
                 .map(|c| c.file.bytes_alloc)
@@ -541,7 +645,7 @@ pub fn scan_checked(root: &Path, opts: &DuplicateOpts) -> Result<DuplicateScan, 
         .map(|g| g.reclaimable_bytes)
         .fold(0u64, u64::saturating_add);
 
-    Ok(DuplicateScan {
+    Ok(Some(DuplicateScan {
         root: canon_root,
         min_bytes,
         files_scanned,
@@ -549,7 +653,7 @@ pub fn scan_checked(root: &Path, opts: &DuplicateOpts) -> Result<DuplicateScan, 
         hardlinks_skipped,
         reclaimable_bytes,
         groups,
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -779,5 +883,27 @@ mod tests {
         .unwrap();
         assert!(result.groups.is_empty());
         assert_eq!(result.files_scanned, 1);
+    }
+
+    #[test]
+    fn scan_with_progress_stops_when_cancelled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let payload = vec![0x77u8; 32_768];
+        fs::write(root.join("a.bin"), &payload).unwrap();
+        fs::write(root.join("b.bin"), &payload).unwrap();
+
+        let cancel = AtomicBool::new(true);
+        let res = scan_with_progress(
+            root,
+            &DuplicateOpts {
+                min_bytes: 16_384,
+                ..Default::default()
+            },
+            Some(&cancel),
+            None,
+        )
+        .unwrap();
+        assert!(res.is_none());
     }
 }

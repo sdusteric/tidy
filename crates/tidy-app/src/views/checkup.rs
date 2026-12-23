@@ -12,6 +12,7 @@ use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use tidy_core::api::Command;
+use tidy_core::growth::DiskGrowth;
 use tidy_core::model::{Checkup, SettingsLink};
 use tidy_core::reminder::ReminderDate;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -57,6 +58,8 @@ pub struct Parts {
 pub struct CheckupState {
     /// The latest check up, from `checkups.jsonl` or from this session.
     pub last: Option<Checkup>,
+    /// Disk growth between the last two recorded check ups, when at least two exist.
+    pub growth: Option<DiskGrowth>,
     /// The last check up was asked for.
     pub loaded: bool,
     pub running: bool,
@@ -79,6 +82,21 @@ impl TidyModel {
         }
     }
 
+    fn load_latest_growth(&mut self, cx: &mut Context<Self>) {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        if !send(cx, Command::LatestGrowth { reply }) {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let growth = rx.await.ok().flatten();
+            let _ = this.update(cx, |m, cx| {
+                m.checkup.growth = growth;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn load_last_checkup(&mut self, cx: &mut Context<Self>) {
         if self.checkup.loaded {
             return;
@@ -91,8 +109,12 @@ impl TidyModel {
         cx.spawn(async move |this, cx| {
             let last = rx.await.ok().flatten();
             let _ = this.update(cx, |m, cx| {
+                let has_checkup = last.is_some() || m.checkup.last.is_some();
                 if m.checkup.last.is_none() {
                     m.checkup.last = last;
+                }
+                if has_checkup && m.checkup.growth.is_none() {
+                    m.load_latest_growth(cx);
                 }
                 cx.notify();
             });
@@ -138,6 +160,7 @@ impl TidyModel {
         };
         self.checkup.last = Some(checkup);
         self.checkup.loaded = true;
+        self.load_latest_growth(cx);
         // A new check up moves the reminder: replace the single pending notification.
         if self.settings.reminder_enabled && self.checkup.permission == Some(Permission::Granted) {
             if let Some(n) = notifier(cx) {
@@ -293,10 +316,40 @@ pub struct Cards {
     pub memory: Card,
 }
 
+/// Minimum byte change (100 MB) required before surfacing a Check up growth line.
+const GROWTH_LINE_MIN_BYTES: u64 = 100_000_000;
+
+/// Plain summary of the biggest Cleanup group change between the last two check ups, or None
+/// when nothing changed by at least 100 MB.
+pub fn growth_line(growth: &DiskGrowth) -> Option<String> {
+    if let Some(top) = growth.grew.first()
+        && top.delta_bytes > 0
+        && (top.delta_bytes as u64) >= GROWTH_LINE_MIN_BYTES
+    {
+        return Some(format!(
+            "{}: {} more to clean than the check up before",
+            top.group.label(),
+            format::size(top.delta_bytes as u64)
+        ));
+    }
+    if let Some(top) = growth.shrank.first()
+        && top.delta_bytes < 0
+        && top.delta_bytes.unsigned_abs() >= GROWTH_LINE_MIN_BYTES
+    {
+        return Some(format!(
+            "{}: {} less to clean than the check up before",
+            top.group.label(),
+            format::size(top.delta_bytes.unsigned_abs())
+        ));
+    }
+    None
+}
+
 pub fn cards(m: &TidyModel) -> Cards {
     let c = &m.checkup;
     let part = |done: bool| c.running && !done;
     let last = c.last.as_ref();
+    let growth = c.growth.as_ref().and_then(growth_line);
 
     let cleanup = if part(c.parts.cleanup) {
         Card::checking()
@@ -306,9 +359,12 @@ pub fn cards(m: &TidyModel) -> Cards {
         let line = if let Some(Notice::Moved { bytes }) = &m.cleanup.notice {
             format!("Moved {} to the Trash", format::size(*bytes))
         } else if review > 0 {
-            format!("{} more to review", format::size(review))
+            match &growth {
+                Some(g) => format!("{} more to review \u{00B7} {g}", format::size(review)),
+                None => format!("{} more to review", format::size(review)),
+            }
         } else {
-            String::new()
+            growth.unwrap_or_default()
         };
         if safe == 0 {
             Card {
@@ -1079,5 +1135,31 @@ mod tests {
         ] {
             assert!(!s.contains('\u{2014}'), "{s}");
         }
+    }
+
+    #[test]
+    fn cleanup_card_shows_top_group_growth_when_available() {
+        use tidy_core::growth::{DiskGrowth, GroupGrowth};
+        use tidy_core::model::Group;
+
+        let growth = DiskGrowth {
+            previous_at: 100,
+            current_at: 200,
+            total_delta_bytes: 4_200_000_000,
+            safe_delta_bytes: 4_200_000_000,
+            grew: vec![GroupGrowth {
+                group: Group::Developer,
+                previous_bytes: 1_000_000_000,
+                current_bytes: 5_200_000_000,
+                delta_bytes: 4_200_000_000,
+            }],
+            shrank: vec![],
+        };
+        let line = growth_line(&growth).unwrap();
+        assert_eq!(
+            line,
+            "Developer: 4.2 GB more to clean than the check up before"
+        );
+        assert!(!line.contains('\u{2014}'));
     }
 }

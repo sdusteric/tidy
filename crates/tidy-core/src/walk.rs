@@ -302,6 +302,269 @@ pub fn measure_bulk(path: &Path, opts: &WalkOpts, threads: usize) -> Size {
     total
 }
 
+/// Callback checking an entry's name and whether it is a folder for a project guard refusal.
+pub(crate) type CleanupGuardFn<'a, G> = &'a dyn Fn(&str, bool) -> Option<G>;
+
+/// What [`walk_cleanup`] collected in one bulk walk of a Cleanup candidate.
+pub(crate) struct CleanupWalk<G> {
+    pub newest: Option<u64>,
+    pub size: Size,
+    pub guard: Option<G>,
+    pub holds_denied: bool,
+    pub complete: bool,
+}
+
+/// Walks a Cleanup candidate (`path`) once with `getattrlistbulk`, collecting its newest
+/// non-`.DS_Store` regular-file mtime, its allocated and logical size (hard links counted once),
+/// any project-guard hit (`flag`), and whether it holds a denied name or unreadable subfolder.
+///
+/// Stops early when `halt()` or `opts.cancelled()` fires (marking `complete = false`), when
+/// `flag` returns `Some(g)`, when `stop_at` is reached by a regular file's mtime, or when
+/// `stop_on_denied` is true and a denied name or unreadable subfolder is found.
+pub(crate) fn walk_cleanup<G>(
+    path: &Path,
+    opts: &WalkOpts,
+    stop_at: Option<u64>,
+    stop_on_denied: bool,
+    flag: Option<CleanupGuardFn<'_, G>>,
+    halt: &dyn Fn() -> bool,
+) -> CleanupWalk<G> {
+    let empty_complete = CleanupWalk {
+        newest: None,
+        size: Size::default(),
+        guard: None,
+        holds_denied: false,
+        complete: true,
+    };
+    let Ok(meta) = path.symlink_metadata() else {
+        return empty_complete;
+    };
+    let device = opts.device.unwrap_or(meta.dev());
+    if meta.file_type().is_symlink() || meta.dev() != device || meta.st_flags() & SF_DATALESS != 0 {
+        return empty_complete;
+    }
+    if meta.is_file() {
+        let mut size = Size::default();
+        let inodes = Inodes::new();
+        if !opts.denied(path) {
+            count(&meta, &inodes, &mut size);
+        }
+        return CleanupWalk {
+            newest: Some(meta.mtime().max(0) as u64),
+            size,
+            guard: None,
+            holds_denied: false,
+            complete: true,
+        };
+    }
+    if !meta.is_dir() {
+        return empty_complete;
+    }
+    let Ok(root_fd) = open_dir(None, path, path.as_os_str()) else {
+        return CleanupWalk {
+            holds_denied: true,
+            ..empty_complete
+        };
+    };
+    if fd_device(&root_fd) != Some(device) {
+        return empty_complete;
+    }
+
+    let full_check_depth = DENYLIST
+        .iter()
+        .chain(OWN_FOLDERS)
+        .map(|e| e.split('/').count())
+        .max()
+        .unwrap_or(0);
+    let inodes = Inodes::new();
+    let mut buf = vec![0u64; BULK_BUF / 8];
+    let mut newest: Option<u64> = None;
+    let mut size = Size::default();
+    let mut holds_denied = false;
+
+    struct DirFrame {
+        _owned: Option<OwnedFd>,
+        raw: Option<RawFd>,
+        path: PathBuf,
+        subdirs: Vec<OsString>,
+        next: usize,
+    }
+
+    let process_dir = |fd: RawFd,
+                       dir: &Path,
+                       buf: &mut [u64],
+                       newest: &mut Option<u64>,
+                       size: &mut Size,
+                       holds_denied: &mut bool|
+     -> (Vec<OsString>, Option<G>, bool) {
+        let entries = match read_entries(fd, buf) {
+            Ok(e) => e,
+            Err(_) => {
+                *holds_denied = true;
+                return (Vec::new(), None, stop_on_denied);
+            }
+        };
+        let depth = opts.deny_depth(dir);
+        let mut subdirs = Vec::new();
+        for e in entries {
+            if denied_name(&e.name) {
+                *holds_denied = true;
+                if stop_on_denied {
+                    return (Vec::new(), None, true);
+                }
+                continue;
+            }
+            if e.kind == Kind::Other || e.dev != device {
+                continue;
+            }
+            if let Some(f) = flag {
+                let name = e.name.to_string_lossy();
+                if let Some(g) = f(&name, e.kind == Kind::Dir) {
+                    return (Vec::new(), Some(g), true);
+                }
+            }
+            if e.kind == Kind::Dir && e.dataless {
+                continue;
+            }
+            if let Some(d) = depth
+                && d < full_check_depth
+                && opts.denied(&dir.join(&e.name))
+            {
+                continue;
+            }
+            match e.kind {
+                Kind::Dir => subdirs.push(e.name),
+                Kind::File => {
+                    if e.nlink <= 1 || inodes.insert(e.dev, e.ino) {
+                        size.alloc += e.alloc;
+                        size.logical += e.logical;
+                        size.files += 1;
+                    }
+                    if e.name != OsStr::new(".DS_Store") {
+                        *newest = (*newest).max(Some(e.mtime));
+                        if stop_at.is_some_and(|s| e.mtime >= s) {
+                            return (Vec::new(), None, true);
+                        }
+                    }
+                }
+                Kind::Other => {}
+            }
+        }
+        (subdirs, None, false)
+    };
+
+    if halt() || opts.cancelled() {
+        return CleanupWalk {
+            newest,
+            size,
+            guard: None,
+            holds_denied,
+            complete: false,
+        };
+    }
+    let root_raw = root_fd.as_raw_fd();
+    let (root_subdirs, guard, stopped) = process_dir(
+        root_raw,
+        path,
+        &mut buf,
+        &mut newest,
+        &mut size,
+        &mut holds_denied,
+    );
+    if guard.is_some() || stopped {
+        return CleanupWalk {
+            newest,
+            size,
+            guard,
+            holds_denied,
+            complete: true,
+        };
+    }
+
+    let mut stack = vec![DirFrame {
+        _owned: Some(root_fd),
+        raw: Some(root_raw),
+        path: path.to_path_buf(),
+        subdirs: root_subdirs,
+        next: 0,
+    }];
+    while let Some(top) = stack.last_mut() {
+        if top.next == top.subdirs.len() {
+            stack.pop();
+            continue;
+        }
+        if halt() || opts.cancelled() {
+            return CleanupWalk {
+                newest,
+                size,
+                guard: None,
+                holds_denied,
+                complete: false,
+            };
+        }
+        let name = std::mem::take(&mut top.subdirs[top.next]);
+        top.next += 1;
+        let child = top.path.join(&name);
+        let parent_raw = top.raw;
+        let fd = match open_dir(parent_raw, &child, &name) {
+            Ok(fd) => fd,
+            Err(_) => {
+                holds_denied = true;
+                if stop_on_denied {
+                    return CleanupWalk {
+                        newest,
+                        size,
+                        guard: None,
+                        holds_denied,
+                        complete: true,
+                    };
+                }
+                continue;
+            }
+        };
+        if fd_device(&fd) != Some(device) {
+            continue;
+        }
+        let (subdirs, guard, stopped) = process_dir(
+            fd.as_raw_fd(),
+            &child,
+            &mut buf,
+            &mut newest,
+            &mut size,
+            &mut holds_denied,
+        );
+        if guard.is_some() || stopped {
+            return CleanupWalk {
+                newest,
+                size,
+                guard,
+                holds_denied,
+                complete: true,
+            };
+        }
+        let (owned, raw) = if stack.len() < KEEP_FD_DEPTH {
+            let raw = fd.as_raw_fd();
+            (Some(fd), Some(raw))
+        } else {
+            (None, None)
+        };
+        stack.push(DirFrame {
+            _owned: owned,
+            raw,
+            path: child,
+            subdirs,
+            next: 0,
+        });
+    }
+    CleanupWalk {
+        newest,
+        size,
+        guard: None,
+        holds_denied,
+        complete: true,
+    }
+}
+
 /// The reference walker. It defines what [`measure`] must return.
 ///
 /// It lists folders with `readdir` and reads each entry with `fstatat`, both relative to an
@@ -1382,5 +1645,58 @@ mod tests {
                 files: 6
             }
         );
+    }
+
+    #[test]
+    fn walk_cleanup_matches_measure_and_handles_symlinks_hardlinks_ds_store_depth_and_guards() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let cand = root.join("cache");
+        std::fs::create_dir_all(&cand).unwrap();
+
+        // Regular file + hard link (counts once) + .DS_Store (counted in size, ignored in newest)
+        let f1 = cand.join("a.bin");
+        std::fs::write(&f1, vec![1u8; 8192]).unwrap();
+        std::fs::hard_link(&f1, cand.join("a-link.bin")).unwrap();
+        std::fs::write(cand.join(".DS_Store"), b"ds").unwrap();
+
+        // Symlink to outside file must not be followed
+        let outside = root.join("outside.bin");
+        std::fs::write(&outside, vec![2u8; 16384]).unwrap();
+        symlink(&outside, cand.join("sym.bin")).unwrap();
+
+        // Deep nesting past KEEP_FD_DEPTH (16)
+        let mut deep = cand.clone();
+        for i in 0..20 {
+            deep.push(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("leaf.bin"), vec![3u8; 4096]).unwrap();
+
+        let opts = WalkOpts::for_root(&root);
+        let walked: CleanupWalk<&'static str> =
+            walk_cleanup(&cand, &opts, None, true, None, &|| false);
+        let measured = measure(&cand, &opts);
+        assert!(walked.complete);
+        assert!(!walked.holds_denied);
+        assert_eq!(walked.size, measured);
+        assert!(walked.newest.is_some());
+
+        // Project guard stops early on .git
+        std::fs::create_dir(cand.join(".git")).unwrap();
+        let guard_fn = |name: &str, _is_dir: bool| (name == ".git").then_some("git");
+        let guarded = walk_cleanup(&cand, &opts, None, true, Some(&guard_fn), &|| false);
+        assert!(guarded.complete);
+        assert_eq!(guarded.guard, Some("git"));
+        std::fs::remove_dir(cand.join(".git")).unwrap();
+
+        // Denied name inside tree sets holds_denied = true
+        std::fs::write(deep.join("state.sqlite"), b"db").unwrap();
+        let denied: CleanupWalk<&'static str> =
+            walk_cleanup(&cand, &opts, None, true, None, &|| false);
+        assert!(denied.complete);
+        assert!(denied.holds_denied);
     }
 }

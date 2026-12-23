@@ -7,9 +7,11 @@
 //!    folders of `Library/Caches`, the Electron and Chromium cache folders, and the project
 //!    build output found by walking the project roots (never into `.git`, never into a match,
 //!    never through a symlink, at most [`PROJECT_MAX_DEPTH`] levels).
-//! 2. **Dates.** The newest file mtime inside each candidate (and, for project rules, in the
-//!    project folder) decides the 24-hour skip, the age rules and the keep-newest policy.
-//! 3. **Sizes.** `walk::measure` gives allocated and logical bytes of what is left.
+//! 2. **Dates, sizes and safety in one bulk pass.** `walk::walk_cleanup` collects newest mtime,
+//!    allocated and logical bytes (hard links once), project-guard hits and denied-name checks in
+//!    one `getattrlistbulk` traversal per candidate, stopping early on recent files or guards.
+//! 3. **Keep-newest and age filtering.** Drops items inside the 24-hour window, too new for their
+//!    rule, in use, or holding denied names.
 //! 4. **Assemble.** Blocked items (the owner is running) are unticked with "Quit <App>
 //!    first"; matches under 1 MB fold into one "N small items" row per rule and folder.
 //!
@@ -35,7 +37,7 @@ use crate::rules::{
 };
 use crate::store::{read_json, read_json_lines, write_json_atomic};
 use crate::trash::{Checked, check};
-use crate::walk::{Size, WalkOpts, device_of, measure};
+use crate::walk::{Size, WalkOpts, device_of, walk_cleanup};
 
 /// The signature line Cargo writes into `CACHEDIR.TAG`.
 const CARGO_TAG_SIGNATURE: &str = "Signature: 8a477f597d28d172789f06886806bc55";
@@ -169,7 +171,7 @@ pub fn scan_cleanup_within(
         return plan;
     }
 
-    // Step 2: dates.
+    // Step 2: dates, sizes and denied-name check in one bulk pass per candidate.
     let mut cands = run_parallel(&ctx, cands, progress, |c| c.stat(&ctx));
     keep_newest(&mut cands);
     cands.retain(|c| c.passes_age(&ctx));
@@ -177,11 +179,15 @@ pub fn scan_cleanup_within(
         return plan;
     }
 
-    // Step 3: sizes.
-    let mut cands = run_parallel(&ctx, cands, progress, |c| c.size(&ctx));
-    if ctx.cancelled() {
-        return plan;
+    // The move refuses a folder that holds a file Tidy never touches (a cookie store, a
+    // `*.sqlite`), so the scan does not offer it either (design 6.3, 18.1).
+    for c in &mut cands {
+        if c.size.files > 0 && c.holds_denied {
+            tracing::info!(path = %c.path.display(), "holds files Tidy never touches");
+            c.dropped = true;
+        }
     }
+    cands.retain(|c| !c.dropped);
 
     // A rule that ran out of time offers nothing, and says so.
     let over = ctx.clocks.over_keys();
@@ -362,14 +368,7 @@ impl<'a> Ctx<'a> {
             return Some(*v);
         }
         let halt = || self.cancelled() || self.clocks.over(key);
-        let walk = walk_dates(
-            dir,
-            self,
-            None,
-            &|name: &str| rules::is_output_name(name),
-            None,
-            &halt,
-        );
+        let walk = walk_dates(dir, self, &|name: &str| rules::is_output_name(name), &halt);
         if !walk.complete {
             return None;
         }
@@ -521,6 +520,7 @@ struct Cand {
     newest: Option<u64>,
     project_newest: Option<u64>,
     dropped: bool,
+    holds_denied: bool,
     size: Size,
 }
 
@@ -549,11 +549,13 @@ impl Cand {
             newest: None,
             project_newest: None,
             dropped: false,
+            holds_denied: false,
             size: Size::default(),
         }
     }
 
-    /// Step 2 for one candidate: the project's newest mtime, then the target's.
+    /// Step 2 for one candidate: the project's newest mtime, then one bulk walk of the target
+    /// that collects newest mtime, allocated/logical size, project guard and denied names.
     fn stat(&mut self, ctx: &Ctx) {
         if ctx.cancelled() {
             self.dropped = true;
@@ -575,36 +577,41 @@ impl Cand {
                 return;
             }
         }
-        // Without a keep-newest policy a file inside the 24-hour window ends the walk early:
-        // the candidate is dropped either way.
+        // Without a keep-newest policy a file inside the 24-hour window or a denied name ends the
+        // walk early: the candidate is dropped either way.
         let stop = self
             .keep
             .is_none()
             .then(|| ctx.now.saturating_sub(RECENT_SECS));
+        let stop_on_denied = self.keep.is_none();
         let halt = || ctx.cancelled() || ctx.clocks.over(key);
-        let Some(parent) = self.output_parent.clone() else {
-            let walk = walk_dates(&self.path, ctx, stop, &|_| false, None, &halt);
-            self.newest = walk.newest;
-            self.dropped |= !walk.complete;
-            return;
-        };
-        // Build output: the same walk also looks for what the project guard refuses.
-        let walk = walk_dates(&self.path, ctx, stop, &|_| false, Some(&guard_name), &halt);
-        let (newest, flagged) = (walk.newest, walk.guard);
-        self.newest = newest;
-        if !walk.complete {
+        let mut walk_opts = ctx.walk.clone();
+        walk_opts.device = ctx.device;
+        walk_opts.cancel = Some(ctx.clocks.stop_flag(key));
+
+        let flag: Option<&GuardFn> = self.output_parent.is_some().then_some(&guard_name);
+        let walk = walk_cleanup(&self.path, &walk_opts, stop, stop_on_denied, flag, &halt);
+        self.newest = walk.newest;
+        self.size = walk.size;
+        self.holds_denied = walk.holds_denied;
+        ctx.files.fetch_add(self.size.files, Ordering::Relaxed);
+        ctx.bytes.fetch_add(self.size.alloc, Ordering::Relaxed);
+
+        if !walk.complete || ctx.clocks.over(key) {
             self.dropped = true;
             return;
         }
-        if let Some(guard) = flagged {
+        if let Some(guard) = walk.guard {
             tracing::info!(path = %self.path.display(), "project guard: {}", guard.reason());
             self.dropped = true;
             return;
         }
-        let recent = newest.is_some_and(|t| ctx.age_secs(t) <= RECENT_SECS);
-        if !recent && let Some(guard) = ctx.git_guard(&parent, &self.path) {
-            tracing::info!(path = %self.path.display(), "project guard: {}", guard.reason());
-            self.dropped = true;
+        if let Some(parent) = &self.output_parent {
+            let recent = self.newest.is_some_and(|t| ctx.age_secs(t) <= RECENT_SECS);
+            if !recent && let Some(guard) = ctx.git_guard(parent, &self.path) {
+                tracing::info!(path = %self.path.display(), "project guard: {}", guard.reason());
+                self.dropped = true;
+            }
         }
     }
 
@@ -624,32 +631,6 @@ impl Cand {
             return false;
         }
         !(self.in_use && uses_path(&ctx.running, &self.path))
-    }
-
-    /// Step 3 for one candidate.
-    fn size(&mut self, ctx: &Ctx) {
-        if ctx.cancelled() {
-            self.dropped = true;
-            return;
-        }
-        *ctx.current.lock().unwrap_or_else(|e| e.into_inner()) = Some(self.path.clone());
-        let key = budget_key(self.rule_id);
-        let mut walk = ctx.walk.clone();
-        walk.cancel = Some(ctx.clocks.stop_flag(key));
-        self.size = measure(&self.path, &walk);
-        if ctx.clocks.over(key) {
-            // Stopped part way: the size is not the whole folder's.
-            self.dropped = true;
-            return;
-        }
-        // The move refuses a folder that holds a file Tidy never touches (a cookie store, a
-        // `*.sqlite`), so the scan does not offer it either (design 6.3, 18.1).
-        if self.size.files > 0 && crate::trash::holds_denied_name(&self.path).unwrap_or(true) {
-            tracing::info!(path = %self.path.display(), "holds files Tidy never touches");
-            self.dropped = true;
-        }
-        ctx.files.fetch_add(self.size.files, Ordering::Relaxed);
-        ctx.bytes.fetch_add(self.size.alloc, Ordering::Relaxed);
     }
 
     /// The age in days the reason shows: since the project's or the target's newest file.
@@ -1390,6 +1371,7 @@ fn project_cand(
         newest: None,
         project_newest: None,
         dropped: false,
+        holds_denied: false,
         size: Size::default(),
     }
 }
@@ -1548,8 +1530,6 @@ type GuardFn = dyn Fn(&str, bool) -> Option<Guard>;
 /// What [`walk_dates`] found.
 struct DateWalk {
     newest: Option<u64>,
-    /// The first entry the flag refused, if any.
-    guard: Option<Guard>,
     /// False when `halt` stopped the walk before it saw everything.
     complete: bool,
 }
@@ -1558,35 +1538,29 @@ struct DateWalk {
 /// it is a file). Symlinks are not followed, other devices and denylisted paths are skipped,
 /// `.DS_Store` is ignored, and folders for which `skip_dir` is true are not entered.
 ///
-/// With `stop_at`, the walk ends as soon as a file with an mtime at or after it is found; the
-/// value returned is then a lower bound that is at least `stop_at`. With `flag`, it also ends
-/// at the first entry whose name and kind (`true` for a folder) `flag` refuses. `halt` is asked
-/// before each folder; when it says stop, the result is marked incomplete.
+/// `halt` is asked before each folder; when it says stop, the result is marked incomplete.
 fn walk_dates(
     path: &Path,
     ctx: &Ctx,
-    stop_at: Option<u64>,
     skip_dir: &dyn Fn(&str) -> bool,
-    flag: Option<&GuardFn>,
     halt: &dyn Fn() -> bool,
 ) -> DateWalk {
-    let done = |newest, guard| DateWalk {
+    let done = |newest| DateWalk {
         newest,
-        guard,
         complete: true,
     };
     let Ok(meta) = path.symlink_metadata() else {
-        return done(None, None);
+        return done(None);
     };
     if !ctx.plain(&meta) {
-        return done(None, None);
+        return done(None);
     }
     let mtime = |m: &std::fs::Metadata| m.mtime().max(0) as u64;
     if meta.is_file() {
-        return done(Some(mtime(&meta)), None);
+        return done(Some(mtime(&meta)));
     }
     if !meta.is_dir() {
-        return done(None, None);
+        return done(None);
     }
     let mut best: Option<u64> = None;
     let mut stack = vec![path.to_path_buf()];
@@ -1594,7 +1568,6 @@ fn walk_dates(
         if halt() {
             return DateWalk {
                 newest: best,
-                guard: None,
                 complete: false,
             };
         }
@@ -1608,9 +1581,6 @@ fn walk_dates(
             }
             let name = e.file_name();
             let name = name.to_string_lossy();
-            if let Some(g) = flag.and_then(|f| f(&name, m.is_dir())) {
-                return done(best, Some(g));
-            }
             let child = e.path();
             if is_denied(&ctx.root, &child) {
                 continue;
@@ -1622,13 +1592,10 @@ fn walk_dates(
             } else if m.is_file() && name != ".DS_Store" {
                 let t = mtime(&m);
                 best = best.max(Some(t));
-                if stop_at.is_some_and(|s| t >= s) {
-                    return done(best, None);
-                }
             }
         }
     }
-    done(best, None)
+    done(best)
 }
 
 // ---------- Project guard ----------

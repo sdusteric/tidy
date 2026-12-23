@@ -318,6 +318,7 @@ impl DialogSpec {
             kind: crate::views::dialogs::DialogKind::Uninstall,
             title: format!("Uninstall {name}?"),
             body: Some("You can put them back from the Trash until you empty it.".to_string()),
+            warning: None,
             rows: ticked
                 .iter()
                 .map(|i| (row_label(i), format::size(i.bytes.unwrap_or(0))))

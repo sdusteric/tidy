@@ -20,12 +20,14 @@ use crate::views::KeyStop;
 use crate::views::overlay::{Phase, Sheet, present};
 use gpui_kit::base::FocusTrapElement as _;
 
-/// The focus handles of a live dialog: the container that traps Tab, and Cancel, which gets the
-/// focus first because it is the safe choice.
+/// The focus handles of a live dialog: the container that traps Tab, Cancel (which gets the
+/// focus first because it is the safe choice), and Confirm (kept stable across the enter
+/// animation so focus never drops when the animation finishes).
 #[derive(Clone)]
 pub struct DialogFocus {
     pub trap: FocusHandle,
     pub cancel: FocusHandle,
+    pub confirm: FocusHandle,
 }
 
 /// Shown when any selected item lives under `~/Library` (C10).
@@ -615,9 +617,8 @@ pub fn render_dialog(
                     } else {
                         ButtonKind::Primary
                     },
-                    // No handle of its own: gpui gives it one, in tab order after Cancel.
                     !leaving,
-                    None,
+                    focus.map(|f| &f.confirm),
                     t,
                     on_confirm,
                 )),

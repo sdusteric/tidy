@@ -52,8 +52,9 @@ impl Traps {
         Traps {
             dialog: DialogFocus {
                 trap: cx.focus_handle(),
-                // Cancel is a tab stop like any button; gpui reads that flag off the handle.
+                // Both buttons carry stable tab-stop handles so focus survives the enter animation.
                 cancel: cx.focus_handle().tab_stop(true),
+                confirm: cx.focus_handle().tab_stop(true),
             },
             menu: cx.focus_handle(),
             details: cx.focus_handle(),
